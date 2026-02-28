@@ -1,0 +1,990 @@
+---
+title: "Statistical analysis"
+format: html
+editor: visual
+---
+
+```{r}
+library(tidyverse)
+library(here)
+library(lme4)
+library(MuMIn)
+library(lmerTest)
+library(readxl)
+library(corrplot)
+library(car) #To calculate the variance inflation factor (VIF)
+```
+
+# Main functions to perform statistical analysis.
+
+## Detection of correlations
+
+```{r}
+Correlations <- function(file, list_covariates, selection = NULL){
+  HRPD <- read.csv(here("Outputs", file))
+  HRPD <- na.omit(HRPD[,list_covariates])
+  
+  if (!is.null(selection)){
+    HRPD <- HRPD[HRPD$Species %in% selection, ]
+  }
+  
+  Mat_cor <- sapply(list_covariates, function(i){
+    Vect_cor <- sapply(list_covariates, function(j){
+      Corr <- cor(HRPD[[i]], HRPD[[j]], method = "spearman")
+      return(Corr)
+    })
+    return(Vect_cor)
+  })
+  
+  corrplot(Mat_cor, method = "number", diag = F, tl.col = "black", type = "upper")
+
+  
+  #We will select the most variable variables
+  variances <- apply(HRPD[, list_covariates], 2, var, na.rm = T)
+  
+  print("VARIANCES")
+  print(variances)
+  
+}
+```
+
+```{r}
+VarInfFac <- function(file, full_formula, selection = NULL){
+  
+  HRPD <- read.csv(here("Outputs", file))
+  
+  if (!is.null(selection)){
+    HRPD <- HRPD[HRPD$Species %in% selection, ]
+  }
+  
+  options(na.action = na.omit)
+  full_model <- lmer(full_formula, data = HRPD, weights = weightsMLM)
+  vif_results <- vif(full_model)
+  
+  print("VIF")
+  print(vif_results)
+  
+}
+  
+```
+
+## Correlations 2 (Figure S4)
+
+```{r}
+Correlations2 <- function(file, list_covariates, list_names, selection = NULL){
+  HRPD <- read.csv(here("Outputs", file))
+  HRPD <- na.omit(HRPD[,list_covariates])
+  
+  if (!is.null(selection)){
+    HRPD <- HRPD[HRPD$Species %in% selection, ]
+  }
+  
+  Mat_cor <- sapply(list_covariates, function(i){
+    Vect_cor <- sapply(list_covariates, function(j){
+      Corr <- cor(HRPD[[i]], HRPD[[j]], method = "spearman")
+      return(Corr)
+    })
+    return(Vect_cor)
+  })
+  
+  Mat_pv <- sapply(list_covariates, function(i){
+    Vect_pv <- sapply(list_covariates, function(j){
+      pv <- cor.test(HRPD[[i]], HRPD[[j]], method = "spearman")$p.value
+      return(pv)
+    })
+    return(Vect_pv)
+  })
+  png(file = here("Outputs", paste(file, "cor.png", sep = "")), width = 2000, height = 2000)
+
+  colnames(Mat_cor) <- list_names ; rownames(Mat_cor) <- list_names ; colnames(Mat_pv) <- list_names ; rownames(Mat_pv) <- list_names
+  
+  corrplot(Mat_cor, p.mat = Mat_pv, method = "color", diag = F, tl.col = "black", number.cex = 4, tl.cex = 5, cl.cex = 5, type = "upper", insig = "blank", sig.level = 0.05)
+
+  dev.off()
+  
+  
+  return(list(Mat_cor, Mat_pv))
+}
+```
+
+### Model validation
+
+For each model, we must verify several assumptions:
+
+\(1\) Are the residuals normally distributed?
+
+\(2\) Is the residual variance the same for all predictor values?
+
+\(3\) Are mixed effects normally distributed?
+
+```{r}
+Model_validation <- function(MODEL){
+  
+  #Residuals
+  ht <- performance::check_heteroscedasticity(MODEL)
+  plot(resid(MODEL) ~ fitted(MODEL), xlab = "Fitted values", ylab = "Residuals", main = paste("Homoscedasticity? Breusch-Pagan test p =", round(ht[1],4)))
+  
+  st <- shapiro.test(resid(MODEL))
+  hist(resid(MODEL), xlab = "Residuals", main = paste("Normality of residuals? Shapiro test p =", round(st$p.value, 4)))
+  
+  #Are intercept and/or slope normally distributed?
+  intercepts <- coefficients(MODEL)$Species[,1]
+  slopes <- coefficients(MODEL)$Species[,2]
+  
+  if (sd(intercepts) != 0){ #According to the model, the slope or the intercept can be constant, and shapiro.test will return an error
+    pv.int.sp <- shapiro.test(intercepts)$p.value
+  } else { pv.int.sp <- "NA, model assumes constant intercept." }
+  
+  if (sd(slopes) != 0){
+    pv.slo.sp <- shapiro.test(slopes)$p.value
+  } else { pv.slo.sp <- "NA, model assumes constant slope." }
+  
+  hist(intercepts, xlab = "Intercepts", main = paste("Normality of intercepts? Shapiro test p =", pv.int.sp))
+  
+  hist(slopes, xlab = "Slopes", main = paste("Normality of slopes? Shapiro test p =", pv.slo.sp))
+  
+  sm <- summary(MODEL)
+  print(sm)
+}
+```
+
+## Model plot
+
+```{r}
+Model_plot <- function(MODEL, file, avg = F){
+  
+  HRPD <- read.csv(here("Outputs", file))
+  
+  sm <- summary(MODEL)
+  
+  if (avg){
+    intercept_general <- sm$coefficients[2,1]
+    slope_Density <- sm$coefficients[2, "log10(Density)" ]
+    
+  } else {
+    intercept_general <- sm$coefficients[1,1]
+    slope_Density <- sm$coefficients[rownames(sm$coefficients) == "log10(Density)",1]
+  }
+  
+  print("Intercept and slope:")
+  print(intercept_general)
+  print(slope_Density)
+  
+  
+  #Let's sort species according to their weight
+  bmspecies <- tapply(HRPD$abm_sex, HRPD$Species, mean)
+  sp_ordered <- names(sort(bmspecies))
+  HRPD$Species <- factor(HRPD$Species, levels = sp_ordered)
+  
+  #We assign 1 color per species
+  palette <- colorRampPalette(c("green", "purple", "red"))
+  colors <- palette(length(sp_ordered))
+  #Let's generate a boucle of shapes.
+  shapes <- c()
+  it <- 0
+  for (i in 1 : length(sp_ordered)){
+    shapes <- c(shapes, it)
+    it <- it + 1
+    if (it > 8){
+      it <- 0
+    }
+  }
+
+  
+  #Now let's represent the slopes by species.
+  ggmlm <- ggplot(data = HRPD, aes(x = Density, y = hr, color = Species, shape = Species, size = (18 * weightsMLM))) +
+    geom_point() +
+    
+    scale_x_log10() +
+    scale_y_log10() +
+    
+    geom_abline(intercept = intercept_general, slope = slope_Density, lwd = 2) +
+    scale_color_manual(values = colors) +
+    scale_shape_manual(values = shapes) +
+    scale_size_continuous(range = c(3, 10)) +
+    labs(x = "Population density (ind/100km²)", y = "Home Range Size (km²)") +
+    
+    theme_classic() +
+    theme(axis.title = element_text(size = 30, family = "Arial"), axis.text = element_text(size = 20), legend.text = element_text(size = 20, family = "Arial"))
+   
+  print(ggmlm)
+  
+  return(ggmlm)
+  
+}
+```
+
+```{r}
+list_covariates <- c("Density", "npp", "ele", "rodr", "artr", "cr", "ps", "rd", "hpd", "hfi")
+full_formula <- formula(log10(hr) ~ log10(Density) + Sex + Sex:log10(Density) + hrm + npp + ele + rodr + artr + cr + ps + rd + hpd + hfi + (1 + log10(Density) | Species ))
+list_variables_corrplot <- c("Density", "npp", "ele", "rodr", "artr", "cr", "ps", "rd", "hpd", "hfi")
+list_names_corrplot <- c("PD", "NPP", "Elevation", "Rodent richness", "Artiodactyla richness", "Croplands", "Pastures", "Road density", "HPD", "HFI")
+```
+
+# Clustering approach
+
+## Global averaging
+
+```{r}
+HRPD.acl <- read.csv(here("Outputs", "HR-PD-Cluster_1-average-HR-and-PD.csv"))
+```
+
+### Description of the dataset
+
+How many species?
+
+```{r}
+length(unique(HRPD.acl$Species))
+```
+
+How many observations?
+
+```{r}
+nrow(HRPD.acl)
+```
+
+How many clusters?
+
+```{r}
+length(unique(HRPD.acl$clustPD))
+```
+
+### Metrics per species
+
+Number of HRS records per species.
+
+```{r}
+nbHRind <- tapply(HRPD.acl$nb_individualsHR, HRPD.acl$Species, sum)
+nbHRind
+```
+
+```{r}
+nbHRpop <- tapply(HRPD.acl$nb_popHR, HRPD.acl$Species, sum)
+nbHRpop
+```
+
+Number of PD records per species.
+
+```{r}
+nbPDpop <- sapply(unique(HRPD.acl$Species), function(i){
+  tab <- HRPD.acl[HRPD.acl$Species == i, ]
+  #We extract the number of PD samples per cluster (this number is unique since we averaged PD at the cluster scale). This way, we avoid adding the number of PD samples of the populations "males" and "females" for example, since we just extract 1 value of PD per cluster.
+  nbPDi <- tapply(tab$nb_popPD, tab$clustPD, unique)
+  #Let's sum the number of PD samples for all the clusters.
+  return(sum(nbPDi))
+})
+nbPDpop
+```
+
+Number of clusters per species.
+
+```{r}
+nb_clusters_species <- tapply(HRPD.acl$clustPD, HRPD.acl$Species, FUN =                                  function(x){                                    retour <- length(unique(x))
+return(retour)                                    })
+nb_clusters_species
+```
+
+Number of HRS/PD pairs per species.
+
+```{r}
+nb_pairs_global <- tapply(HRPD.acl$hr, HRPD.acl$Species, length)
+nb_pairs_global
+```
+
+### Correlations between covariates
+
+```{r}
+Correlations("HR-PD-Cluster_1-average-HR-and-PD.csv", list_covariates)
+```
+
+-\> High correlation between hfi, hpd, cr, rd -\> =\> rd and cr are more informative =\> We keep cr, which has the highest variance.
+
+Are the VIFs under 3?
+
+```{r}
+VarInfFac(file = "HR-PD-Cluster_1-average-HR-and-PD.csv", update(full_formula, .~. - hpd - hfi - rd))
+```
+
+Yes: no more correlation to be depicted.
+
+```{r}
+Correlations2("HR-PD-Cluster_1-average-HR-and-PD.csv", list_variables_corrplot, list_names_corrplot)
+```
+
+### Model selection
+
+```{r}
+#random structure selection
+options(na.action = na.omit)
+MOD.acl.full.slope <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (-1 + log10(Density) | Species ),
+                         data = HRPD.acl, weights = weightsMLM)
+MOD.acl.full.intercept <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (1 | Species ),
+                         data = HRPD.acl, weights = weightsMLM)
+MOD.acl.full.slope_intercept <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (1 + log10(Density) | Species ),
+                         data = HRPD.acl, weights = weightsMLM)
+
+AICc(MOD.acl.full.slope, MOD.acl.full.intercept, MOD.acl.full.slope_intercept)
+```
+
+We select the model with a random intercept and a random slope.
+
+```{r}
+#summary(MOD.acl.full.slope_intercept)
+```
+
+```{r}
+#Fixed structure selection
+options(na.action = na.fail)
+#dr_results.a.cl <- dredge(MOD.acl.full.slope_intercept) #takes time to be computed
+```
+
+```{r}
+#dr_results.a.cl
+#save(dr_results.a.cl, file = here("Models", "dr_results.a.cl.Rdata"))
+```
+
+```{r}
+load(here("Outputs", "dr_results.a.cl.Rdata"))
+#write.csv(data.frame(dr_results.a.cl), here("Models", "dr_results.a.cl.csv"))
+```
+
+```{r}
+#We average the best model(s) (deltaAICc < 2 in comparison to the top model)
+MOD.acl.avg <- model.avg(dr_results.a.cl, subset = delta < 2)
+```
+
+```{r}
+#These models are:
+MOD.acl1 <- lmer(log10(hr) ~ log10(Density) + Sex + cr + hrm + (1 + log10(Density) | Species), data = HRPD.acl, weights = weightsMLM)
+MOD.acl2 <- lmer(log10(hr) ~ Sex + hrm + cr + (1 + log10(Density) | Species), data = HRPD.acl, weights = weightsMLM)
+```
+
+### Model validation
+
+```{r}
+Model_validation(MOD.acl1)
+#Model_validation(MOD.acl2)
+```
+
+### Model interpretation
+
+```{r}
+summary(MOD.acl.avg)
+```
+
+```{r}
+#Part of variance explained
+r.squaredGLMM(MOD.acl1)
+```
+
+Marginal R² = 0.420. Conditional R² = 0.730.
+
+```{r}
+gg.acl <- Model_plot(MOD.acl.avg, "HR-PD-Cluster_1-average-HR-and-PD.csv", avg = T)
+```
+
+```{r}
+gg.acl + ggsave(filename = here("Outputs", "GR_cluster_a.svg"), width = 15, height = 7)
+```
+
+## Spatio-temporal averaging
+
+```{r}
+HRPD.ecl <- read.csv(here("Outputs", "HR-PD-Cluster_closest_averaged.csv"))
+```
+
+### Description of the dataset
+
+How many species?
+
+```{r}
+length(unique(HRPD.ecl$Species))
+```
+
+How many observations?
+
+```{r}
+nrow(HRPD.ecl)
+```
+
+How many clusters?
+
+```{r}
+length(unique(HRPD.ecl$clustPD))
+```
+
+### Correlations between covariates
+
+```{r}
+Correlations("HR-PD-Cluster_closest_averaged.csv", list_covariates)
+```
+
+Are VIF under 3?
+
+```{r}
+VarInfFac(file = "HR-PD-Cluster_closest_averaged.csv", update(full_formula, .~. - hpd - hfi - rd))
+```
+
+Yes: no more collinearity between explanatory variables to be depicted.
+
+```{r}
+Correlations2("HR-PD-Cluster_closest_averaged.csv", list_variables_corrplot, list_names_corrplot)
+```
+
+### Model selection
+
+```{r}
+options(na.action = na.omit)
+MOD.ecl.full.slope <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (-1 + log10(Density) | Species ),
+                         data = HRPD.ecl, weights = weightsMLM)
+MOD.ecl.full.intercept <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (1 | Species ),
+                         data = HRPD.ecl, weights = weightsMLM)
+MOD.ecl.full.slope_intercept <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (1 + log10(Density) | Species ),
+                         data = HRPD.ecl, weights = weightsMLM)
+
+AICc(MOD.ecl.full.slope, MOD.ecl.full.intercept, MOD.ecl.full.slope_intercept)
+```
+
+```{r}
+#summary(MOD.ecl.full.slope_intercept)
+```
+
+```{r}
+options(na.action = na.fail)
+#dr_results.ecl <- dredge(MOD.ecl.full.slope_intercept)
+```
+
+```{r}
+#dr_results.ecl
+#save(dr_results.ecl, file = here("Outputs", "dr_results.ecl.RData"))
+```
+
+```{r}
+load(here("Outputs", "dr_results.ecl.RData"))
+#write.csv(data.frame(dr_results.ecl), here("Models", "dr_results.ecl.csv"))
+```
+
+```{r}
+MOD.cle.avg <- model.avg(dr_results.ecl, subset = delta < 2)
+
+#The retained models are:
+MOD.cle1 <- lmer(log10(hr) ~ log10(Density) + Sex + hrm + cr + (1 + log10(Density) | Species), data = HRPD.ecl, weights = weightsMLM)
+MOD.cle2 <- lmer(log10(hr) ~ log10(Density) + Sex + cr + (1 + log10(Density) | Species), data = HRPD.ecl, weights = weightsMLM)
+```
+
+### Model validation
+
+```{r}
+Model_validation(MOD.cle1)
+#Model_validation(MOD.cle2)
+```
+
+### Model interpretation
+
+```{r}
+summary(MOD.cle.avg)
+```
+
+```{r}
+r.squaredGLMM(MOD.cle1)
+```
+
+Marginal R² = 0.373. Conditional R² = 0.663.
+
+```{r}
+gg.ecl <- Model_plot(MOD.cle.avg, "HR-PD-Cluster_closest_averaged.csv", av = TRUE)
+```
+
+```{r}
+#gg.ecl + ggsave(filename = here("Outputs", "Graph_cluster_spatio-temporal-averaging.svg"), width = 15, height = 7)
+```
+
+# Country approach
+
+## Global averaging
+
+### Description of the dataset
+
+```{r}
+HRPD.a <- read.csv(here("Outputs", "HR-PD-Country_1-average-HR-and-PD.csv"))
+```
+
+How many species?
+
+```{r}
+length(unique(HRPD.a$Species))
+```
+
+How many observations?
+
+```{r}
+nrow(HRPD.a)
+```
+
+How many countries?
+
+```{r}
+length(unique(HRPD.a$Country))
+```
+
+### Metrics per species
+
+```{r}
+nbHRind <- tapply(HRPD.a$nb_individualsHR, HRPD.a$Species, sum)
+nbHRind
+```
+
+```{r}
+nbHRpop <- tapply(HRPD.a$nb_popHR, HRPD.a$Species, sum)
+nbHRpop
+```
+
+Number of PD observations per species. Note that the same PD was assigned for males, females, MCP and KDE.
+
+```{r}
+nbPDpop <- sapply(unique(HRPD.a$Species), function(i){
+  tab <- HRPD.a[HRPD.a$Species == i, ]
+  nbPDi <- tapply(tab$nb_popPD, tab$Country, unique)
+  #Let's sum the number of PD estimates for all the countries.
+  return(sum(nbPDi))
+})
+nbPDpop
+```
+
+Number of countries per species.
+
+```{r}
+nb_countries_species <- tapply(HRPD.a$Country, HRPD.a$Species, FUN =
+                                 function(x){
+                                   retour <- length(unique(x))
+                                   return(retour)
+                                   })
+nb_countries_species
+```
+
+Number of dyads per species following the global averaging approach.
+
+```{r}
+nb_dyads_global <- tapply(HRPD.a$hr, HRPD.a$Species, length)
+nb_dyads_global
+```
+
+### Correlations between covariates
+
+```{r}
+Correlations(file = "HR-PD-Country_1-average-HR-and-PD.csv", list_covariates)
+```
+
+-\> High correlation between hfi, hpd, cr, rd =\> We keep cr to be consistent with the clustering approach.
+
+Let's check the VIF is under 3 when removing hfi, hpd and cr.
+
+```{r}
+VarInfFac(file = "HR-PD-Country_1-average-HR-and-PD.csv", update(full_formula, .~. - hpd - hfi - rd))
+```
+
+```{r}
+Correlations2(file = "HR-PD-Country_1-average-HR-and-PD.csv", list_variables_corrplot, list_names_corrplot)
+```
+
+### Model selection
+
+1)  Random structure selection
+
+```{r}
+options(na.action = na.omit)
+MOD.a.full.slope <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (-1 + log10(Density) | Species ),
+                         data = HRPD.a, weights = weightsMLM)
+MOD.a.full.intercept <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (1 | Species ),
+                         data = HRPD.a, weights = weightsMLM)
+MOD.a.full.slope_intercept <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (1 + log10(Density) | Species ),
+                         data = HRPD.a, weights = weightsMLM)
+
+AICc(MOD.a.full.slope, MOD.a.full.intercept, MOD.a.full.slope_intercept)
+```
+
+-\> Full intercept model
+
+```{r}
+#summary(MOD.a.full.intercept)
+```
+
+```{r}
+options(na.action = na.fail)
+#dr_results.a <- dredge(MOD.a.full.intercept)
+```
+
+```{r}
+#dr_results.a
+#save(dr_results.a, file = here("Outputs", "dr_results.a.Rdata"))
+```
+
+```{r}
+load(here("Outputs", "dr_results.a.Rdata"))
+#write.csv(data.frame(dr_results.a), here("Outputs", "dr_results.a.csv"))
+```
+
+The second more parsimonious model has an AICc greater than the 'best model' by more than 2. Therefore we only keep the 'best' model and we do not perform model averaging.
+
+```{r}
+MOD.a <- lmer(log10(hr) ~ Sex + npp + cr + log10(Density) + (1 | Species), data = HRPD.a, 
+    weights = weightsMLM )
+```
+
+### Model validation
+
+```{r}
+Model_validation(MOD.a)
+```
+
+### Model interpretation
+
+```{r}
+summary(MOD.a)
+```
+
+```{r}
+gg.a <- Model_plot(MOD.a, file = "HR-PD-Country_1-average-HR-and-PD.csv", avg = F)
+```
+
+```{r}
+gg.a + ggsave(filename = here("Outputs", "GR_country_a.svg"), width = 15, height = 7)
+```
+
+## Spatio-temporal averaging
+
+### Description of the dataset
+
+```{r}
+HRPD.e <- read.csv(here("Outputs", "HR-PD-Country_closest_averaged.csv"))
+```
+
+How many species?
+
+```{r}
+length(unique(HRPD.e$Species))
+```
+
+How many observations?
+
+```{r}
+nrow(HRPD.e)
+```
+
+How many countries?
+
+```{r}
+length(unique(HRPD.e$Country))
+```
+
+### Correlations between covariates
+
+```{r}
+Correlations(file = "HR-PD-Country_closest_averaged.csv", list_covariates )
+```
+
+Let's check the VIF is under 3 when removing hfi, hpd and cr.
+
+```{r}
+VarInfFac(file = "HR-PD-Country_closest_averaged.csv", update(full_formula, .~. - hpd - hfi - rd))
+```
+
+We display the correlation plot.
+
+```{r}
+Correlations2(file = "HR-PD-Country_closest_averaged.csv", list_variables_corrplot, list_names_corrplot)
+```
+
+### Model selection
+
+```{r}
+options(na.action = na.omit)
+MOD.e.full.slope <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (-1 + log10(Density) | Species ),
+                         data = HRPD.e, weights = weightsMLM)
+MOD.e.full.intercept <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (1 | Species ),
+                         data = HRPD.e, weights = weightsMLM)
+MOD.e.full.slope_intercept <- lmer(log10(hr) ~
+                           log10(Density) + Sex + Sex:log10(Density) +
+                           hrm + npp + ele + rodr + artr + ps + cr +
+                           (1 + log10(Density) | Species ),
+                         data = HRPD.e, weights = weightsMLM)
+
+AICc(MOD.e.full.slope, MOD.e.full.intercept, MOD.e.full.slope_intercept)
+```
+
+We select the full intercept model.
+
+```{r}
+#summary(MOD.e.full.intercept)
+```
+
+```{r}
+options(na.action = na.fail)
+#dr_results.e <- dredge(MOD.e.full.intercept)
+```
+
+```{r}
+#dr_results.e
+#save(dr_results.e, file = here("Outputs", "dr_results.e.RData"))
+```
+
+```{r}
+load(here("Outputs", "dr_results.e.RData"))
+#write.csv(data.frame(dr_results.e), here("Outputs", "dr_results.e.csv"))
+```
+
+```{r}
+MOD.e <- lmer(log10(hr) ~ log10(Density) + Sex + npp + artr + cr + ele + (1 | Species), data = HRPD.e, weights = weightsMLM)
+```
+
+### Model validation
+
+```{r}
+Model_validation(MOD.e)
+```
+
+### Model interpretation
+
+```{r}
+summary(MOD.e)
+```
+
+```{r}
+gg.e <- Model_plot(MOD.e, file = "HR-PD-Country_closest_averaged.csv", avg = F)
+```
+
+```{r}
+gg.e + ggsave(filename = here("Outputs", "GR_country_e.svg"), width = 15, height = 7)
+```
+
+# Sensitivity analysis : leave-one-out approach
+
+```{r}
+HRPD.a <- read.csv(here("Outputs", "HR-PD-Country_1-average-HR-and-PD.csv"))
+HRPD.e <- read.csv(here("Outputs", "HR-PD-Country_closest_averaged.csv"))
+HRPD.acl <- read.csv(here("Outputs", "HR-PD-Cluster_1-average-HR-and-PD.csv"))
+HRPD.ecl <- read.csv(here("Outputs", "HR-PD-Cluster_closest_averaged.csv"))
+
+#Best model retained in each case
+MOD.str.a <- formula(log10(hr) ~ Sex + npp + cr + log10(Density) + (1 | Species))
+MOD.str.e <- formula(log10(hr) ~ log10(Density) + Sex + npp + artr + cr + ele + (1 | Species))
+MOD.str.acl <- formula(log10(hr) ~ log10(Density) + Sex + cr + hrm + (1 + log10(Density) | Species))
+MOD.str.ecl <- formula(log10(hr) ~ log10(Density) + Sex + hrm + cr + (1 + log10(Density) | Species))
+```
+
+```{r}
+#Let's extract the names of the species, ranked by body mass
+bm_sp_country <- tapply(HRPD.a$abm_sex, HRPD.a$Species, mean)
+species_country <- names(sort(bm_sp_country))
+
+bm_sp_cluster <- tapply(HRPD.acl$abm_sex, HRPD.acl$Species, mean)
+species_cluster <- names(sort(bm_sp_cluster))
+
+species_cluster
+```
+
+## Clustering
+
+```{r}
+Tabcluster <- data.frame(Species = species_cluster, GAnumber = NA, GAestimate = NA, GAse = NA, GApv = NA, GAsign = NA, STAnumber = NA, STAestimate = NA, STAse = NA, STApv = NA, STAsign = NA)
+```
+
+```{r}
+for (i in 1:nrow(Tabcluster)){
+  species <- species_cluster[i]
+  
+  #We remove this species from the 2 clustering datasets (global averaging and spatio-temporal averaging) to form a "reduced" dataset
+  Reda <- HRPD.acl[HRPD.acl$Species != species,]
+  Rede <- HRPD.ecl[HRPD.ecl$Species != species,]
+  
+  #We fit the model on these reduced datasets
+  Ma <- lmer(MOD.str.acl, data = Reda, weights = weightsMLM)
+  Me <- lmer(MOD.str.ecl, data = Rede, weights = weightsMLM)
+  
+  #We get a summary of these models
+  coefa <- summary(Ma)$coefficients["log10(Density)",]
+  coefe <- summary(Me)$coefficients["log10(Density)",]
+  
+  #And we add the relevant values in the table Tabcluster
+  Tabcluster[i,"GAnumber"] <- nrow(HRPD.acl) - nrow(Reda)
+  Tabcluster[i, "GAestimate"] <- round(coefa["Estimate"],3)
+  Tabcluster[i,"GAse"] <- round(coefa["Std. Error"],3)
+  Tabcluster[i,"GApv"] <- coefa["Pr(>|t|)"]
+  #We will transform the p-value into a ** or a ***
+  if (Tabcluster[i, "GApv"] < 0.001){
+    Tabcluster[i, "GAsign"] = "***"
+  } else if (Tabcluster[i, "GApv"] < 0.01) {
+      Tabcluster[i, "GAsign"] = "**"
+  } else if (Tabcluster[i, "GApv"] < 0.05) {
+        Tabcluster[i, "GAsign"] = "*"
+  } else {Tabcluster[i, "GAsign"] = as.character(round(Tabcluster[i, "GApv"], 3))}
+  
+  Tabcluster[i,"STAnumber"] <- nrow(HRPD.ecl) - nrow(Rede)
+  Tabcluster[i, "STAestimate"] <- round(coefe["Estimate"], 3)
+  Tabcluster[i,"STAse"] <- round(coefe["Std. Error"], 3)
+  Tabcluster[i,"STApv"] <- coefe["Pr(>|t|)"]
+  #We will transform the p-value into a ** or a ***
+  if (Tabcluster[i, "STApv"] < 0.001){
+    Tabcluster[i, "STAsign"] = "***"
+  } else if (Tabcluster[i, "STApv"] < 0.01) {
+      Tabcluster[i, "STAsign"] = "**"
+  } else if (Tabcluster[i, "STApv"] < 0.05) {
+        Tabcluster[i, "STAsign"] = "*"
+  } else {Tabcluster[i, "STAsign"] = as.character(round(Tabcluster[i, "STApv"], 3))}
+  
+}
+Tabcluster
+```
+
+## Country
+
+```{r}
+Tabcountry <- data.frame(Species = species_country, GAnumber = NA, GAestimate = NA, GAse = NA, GApv = NA, GAsign = NA, STAnumber = NA, STAestimate = NA, STAse = NA, STApv = NA, STAsign = NA)
+```
+
+```{r}
+for (i in 1:nrow(Tabcountry)){
+  species <- species_country[i]
+  
+  #We remove this species from the 2 country datasets to form a "reduced" dataset
+  Reda <- HRPD.a[HRPD.a$Species != species,]
+  Rede <- HRPD.e[HRPD.e$Species != species,]
+  
+  #We fit the model on these reduced datasets
+  Ma <- lmer(MOD.str.a, data = Reda, weights = weightsMLM)
+  Me <- lmer(MOD.str.e, data = Rede, weights = weightsMLM)
+  
+  #We get a summary of these models
+  coefa <- summary(Ma)$coefficients["log10(Density)",]
+  coefe <- summary(Me)$coefficients["log10(Density)",]
+  
+  #And we add the relevant values in the table Tabcountry
+  Tabcountry[i,"GAnumber"] <- nrow(HRPD.a) - nrow(Reda) #Number of observations removed
+  Tabcountry[i, "GAestimate"] <- round(coefa["Estimate"],3) #We only take 3 digits after .
+  Tabcountry[i,"GAse"] <- round(coefa["Std. Error"],3)
+  Tabcountry[i,"GApv"] <- coefa["Pr(>|t|)"]
+  #We will transform the p-value into a ** or a ***
+  if (Tabcountry[i, "GApv"] < 0.001){
+    Tabcountry[i, "GAsign"] = "***"
+  } else if (Tabcountry[i, "GApv"] < 0.01) {
+      Tabcountry[i, "GAsign"] = "**"
+  } else if (Tabcountry[i, "GApv"] < 0.05) {
+        Tabcountry[i, "GAsign"] = "*"
+  } else {Tabcountry[i, "GAsign"] = Tabcountry[i, "GApv"]}
+  
+  Tabcountry[i, "STAnumber"] <- nrow(HRPD.e) - nrow(Rede)
+  Tabcountry[i, "STAestimate"] <- round(coefe["Estimate"],3)
+  Tabcountry[i,"STAse"] <- round(coefe["Std. Error"],3)
+  Tabcountry[i,"STApv"] <- coefe["Pr(>|t|)"]
+  #We will transform the p-value into a ** or a ***
+  if (Tabcountry[i, "STApv"] < 0.001){
+    Tabcountry[i, "STAsign"] = "***"
+  } else if (Tabcountry[i, "STApv"] < 0.01) {
+      Tabcountry[i, "STAsign"] = "**"
+  } else if (Tabcountry[i, "STApv"] < 0.05) {
+        Tabcountry[i, "STAsign"] = "*"
+  } else {Tabcountry[i, "STAsign"] = Tabcountry[i, "STApv"]}
+
+  
+}
+Tabcountry
+```
+
+## Table S2
+
+Let's build a simplified table.
+
+```{r}
+Tcountry <- unite(data = Tabcountry, col = "Country_GA", c("GAestimate", "GAse"), sep = " ± " )
+Tcountry <- unite(data = Tcountry, col = "Country_GA", c("Country_GA", "GAnumber"), sep = " (n = ")
+Tcountry <- unite(data = Tcountry, col = "Country_GA", c("Country_GA", "GAsign"), sep = " ")
+
+
+Tcountry <- unite(data = Tcountry, col = "Country_STA", c("STAestimate", "STAse"), sep = " ± " )
+Tcountry <- unite(data = Tcountry, col = "Country_STA", c("Country_STA", "STAnumber"), sep = " (n = ")
+Tcountry <- unite(data = Tcountry, col = "Country_STA", c("Country_STA", "STAsign"), sep = " ")
+Tcountry <- Tcountry[,c("Species", "Country_GA", "Country_STA")]
+Tcountry
+```
+
+```{r}
+Tcluster <- unite(data = Tabcluster, col = "Cluster_GA", c("GAestimate", "GAse"), sep = " ± " )
+Tcluster <- unite(data = Tcluster, col = "Cluster_GA", c("Cluster_GA", "GAnumber"), sep = " (n = ")
+Tcluster <- unite(data = Tcluster, col = "Cluster_GA", c("Cluster_GA", "GAsign"), sep = " ")
+
+Tcluster <- unite(data = Tcluster, col = "Cluster_STA", c("STAestimate", "STAse"), sep = " ± " )
+Tcluster <- unite(data = Tcluster, col = "Cluster_STA", c("Cluster_STA", "STAnumber"), sep = " (n = ")
+Tcluster <- unite(data = Tcluster, col = "Cluster_STA", c("Cluster_STA", "STAsign"), sep = " ")
+
+Tcluster <- Tcluster[,c("Species", "Cluster_GA", "Cluster_STA")]
+Tcluster
+```
+
+Let's join the 2 datasets.
+
+```{r}
+Sensitivity <- merge(Tcountry, Tcluster, by = "Species", all.x = TRUE) #all = TRUE means that Species encountered in at least 1
+Sensitivity_ordered <- Sensitivity[order(bm_sp_country),]
+Sensitivity_ordered
+```
+
+```{r}
+write.csv(Sensitivity_ordered, here("Outputs", "Sensitivity_analysis.csv"), row.names = FALSE)
+```
+
+Variation of the slopes.
+
+```{r}
+#Coefficient of variation for clustering / GA (= global averaging)
+sd(Tabcluster$GAestimate)/abs(mean(Tabcluster$GAestimate))
+
+```
+
+```{r}
+#Coefficient of variation for clustering / STA (= Spatio-temporal averaging)
+sd(Tabcluster$STAestimate)/abs(mean(Tabcluster$STAestimate))
+
+```
+
+```{r}
+#Coefficient of variation for country / GA
+sd(Tabcountry$GAestimate)/abs(mean(Tabcountry$GAestimate))
+```
+
+```{r}
+#Coefficient of variation for country / GA
+sd(Tabcountry$STAestimate)/abs(mean(Tabcountry$STAestimate))
+```

@@ -1,0 +1,146 @@
+---
+title: "Home range""
+format: pdf
+editor: visual
+---
+
+The goal of this script is to use the HR dataset to calculate an average mean home range size per species, per location, per sex and per HRS calculation method (KDE or MCP). We will also extract some environmental variables.
+
+```{r}
+library(here)
+library(tidyverse)
+library(readxl)
+library(sf)
+library(raster)
+```
+
+```{r}
+dataHR_tot <- read_xlsx(here("data", "Felids_home_range_data_species_2025_05_02.xlsx"))
+head(dataHR_tot)
+```
+
+A population will be defined by its coordinates.
+
+# Filtering
+
+We must remove subadult HRS. Hopefully, there are only adults:
+
+```{r}
+unique(dataHR_tot$Life_Stage)
+```
+
+There are "Wild" felids and "Experiment" felids. The latter correspond to re-introduced animals. We can keep them for the analysis.
+
+```{r}
+dataHR_tot[dataHR_tot$Context == "Experiment",]$Context_Details
+```
+
+So there is no filtering to do. Let's add an "identity" name for each population.
+
+```{r}
+dataHR <- dataHR_tot
+dataHR$id_pop <- paste(dataHR_tot$Species, dataHR_tot$Sex, dataHR_tot$Latitude, dataHR_tot$Longitude, dataHR$hrm , sep = "_" )
+```
+
+## Study periods
+
+```{r}
+summary(dataHR_tot$yearStart)
+```
+
+```{r}
+summary(dataHR_tot$yearEnd)
+```
+
+So studies were mainly conducted between 1992 and 2010.
+
+# Extraction of average parameters per population
+
+```{r}
+#Baseline table with id_pop, latitude, longitude, country
+populations <- unique(dataHR$id_pop)
+
+l.HR <- lapply(populations, function(id){
+  return( unique(dataHR[dataHR$id_pop == id, c("Species", "Sex", "Latitude", "Longitude", "Country", "hrm")]) )
+})
+
+HRmean <- data.frame(id_pop = populations, bind_rows(l.HR))
+HRmean
+```
+
+Let's calculate the average HRS (and other values) at the population level.
+
+```{r}
+#Home range size
+hr <- aggregate(list(hr = dataHR$hr), list(id_pop = dataHR$id_pop), mean)
+
+#Sex-specific body mass
+abm_sex <- aggregate(list(abm_sex = dataHR$abm_sex), list(id_pop = dataHR$id_pop), unique) #Sex-specific (if possible) or species-specific body-mass
+
+#Study period
+yearStartHR <- aggregate(list(yearStartHR = dataHR$yearStart), list(id_pop = dataHR$id_pop), mean)
+yearEndHR <- aggregate(list(yearEndHR = dataHR$yearEnd), list(id_pop = dataHR$id_pop), mean)
+
+#Number of records
+nb_individuals <- aggregate(list(nb_individuals = dataHR$hr), list(id_pop = dataHR$id_pop), length)
+
+#Species dispersal (will be useful for extracting environmental parameters and creating clusters in the clustering approach)
+Disp_median <- aggregate(list(Disp_median = dataHR$Disp_median), list(id_pop = dataHR$id_pop), unique)
+
+
+#Environmental parameters
+npp <- aggregate(list(npp = dataHR$npp), list(id_pop = dataHR$id_pop), mean)
+ele <- aggregate(list(ele = dataHR$ele), list(id_pop = dataHR$id_pop), mean)
+hfi <- aggregate(list(hfi = dataHR$hfi), list(id_pop = dataHR$id_pop), mean)
+hpd <- aggregate(list(hpd = dataHR$hpd), list(id_pop = dataHR$id_pop), mean)
+rd <- aggregate(list(rd = dataHR$rd), list(id_pop = dataHR$id_pop), mean)
+fr <- aggregate(list(fr = dataHR$fr), list(id_pop = dataHR$id_pop), mean)
+ps <- aggregate(list(ps = dataHR$ps), list(id_pop = dataHR$id_pop), mean)
+cr <- aggregate(list(cr = dataHR$cr), list(id_pop = dataHR$id_pop), mean)
+Buffer_area_km2 <- aggregate(list(Buffer_area_km2 = dataHR$Buffer_area_km2), list(id_pop = dataHR$id_pop), unique)
+```
+
+Let's merge all of it into a single dataset.
+
+```{r}
+Merge <- function(x,y){
+  df <- merge(x,y, by = "id_pop", all.x = TRUE, all.y = TRUE)
+  return(df)
+}
+
+HR <- Reduce(Merge, list(HRmean, hr, abm_sex, yearStartHR, yearEndHR, nb_individuals, Disp_median, npp, ele, hfi, hpd, rd, fr, ps, cr, Buffer_area_km2 ))
+
+HR
+```
+
+# Extraction of prey richness
+
+Rodentia and Artiodactyla richnesses are extracted by considering a species-specific buffer around each HRS data point. This buffer is given by the median dispersal range of the felid species.
+
+```{r}
+#We define the format of the coordinates.
+points <- sp::SpatialPoints(coords=HR[,c("Longitude","Latitude")], proj4string = sp::CRS("+proj=longlat +datum=WGS84 +no_defs"))
+
+#Let's import the raster maps
+rodents <- raster(here("data", "Mammals", "Richness_10km_MAMMALS_mar2018_EckertIV_Rodentia.tif"))
+
+art <- raster(here("data", "Mammals", "Richness_10km_MAMMALS_mar2018_EckertIV_Cetartiodactyla.tif"))
+
+#We extract the values in a buffer around each HRS data point. The radius of the buffer is equal to the median dispersal range of the species (in meters).
+rod_richness <- extract(x = rodents, y = points, buffer = HR$Disp_median * 1000, fun = mean, df = TRUE)
+
+art_richness <- extract(art, points, buffer = HR$Disp_median * 1000, fun = mean, df = TRUE)
+
+
+(rod_richness)
+(art_richness)
+```
+
+```{r}
+HR$rodr <- scale(rod_richness[,2], center = TRUE, scale = TRUE)
+HR$artr <-  scale(art_richness[,2], center = TRUE, scale = TRUE)
+```
+
+```{r}
+write.csv(HR, file = here("Outputs", "Home_range_means.csv"), row.names = FALSE)
+```

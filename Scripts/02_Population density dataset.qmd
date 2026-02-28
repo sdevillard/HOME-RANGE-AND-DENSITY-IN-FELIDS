@@ -1,0 +1,43 @@
+---
+title: "Population Density"
+format: pdf
+editor: visual
+---
+
+```{r}
+library(here)
+library(tidyverse)
+```
+
+```{r}
+dataPD_tot <- read.csv(here("data", "databaseCT_2025_06_30.csv"))
+summary(dataPD_tot)
+```
+
+# Select the useful columns
+
+```{r}
+dataPD <- dataPD_tot[, c("Sname", "DensityPrincipal", "TypeofDensity", "N.Y.lat", "E.X.long", "Country", "Date.Start", "Date.End", "sigma")]
+
+#We transform the date of end or start by the year of end or start. We do it by selecting the 4 last numbers which represent the year.
+
+dataPD$Date.Start <- as.numeric(substring(dataPD$Date.Start, 7, 10))
+dataPD$Date.End <- as.numeric(substring(dataPD$Date.End, 7, 10))
+```
+
+```{r}
+dataPD <- rename(dataPD, c("Species" = "Sname", "Latitude" = "N.Y.lat", "Longitude" = "E.X.long", "yearStartPD" = "Date.Start", "yearEndPD" = "Date.End", "Density" = "DensityPrincipal"))
+#Warning, some columns are not in the right class
+dataPD$sigma <- as.numeric(dataPD$sigma)
+dataPD$Latitude <- as.numeric(dataPD$Latitude) #This variable was not a numeric
+```
+
+Add a column "pop identity'.
+
+```{r}
+dataPD$pop_id <- paste("Popden", 1:nrow(dataPD), sep = "_")
+```
+
+```{r}
+write.csv(dataPD, here("Outputs", "Population-density.csv"), row.names = FALSE)
+```

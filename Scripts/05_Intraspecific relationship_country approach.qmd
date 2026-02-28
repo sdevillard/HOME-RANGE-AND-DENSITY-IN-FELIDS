@@ -1,0 +1,397 @@
+---
+title: "Country dataset"
+format: pdf
+editor: visual
+---
+
+```{r}
+library(here)
+library(tidyverse)
+```
+
+```{r}
+HRmean <- read.csv(here("Outputs", "Home_range_means.csv"))
+PD <- read.csv(here("Outputs", "Population-density.csv"))
+
+#We only use SECR estimations
+PD <- PD |>
+  filter(TypeofDensity == "SECR")
+```
+
+In order to facilitate the calculation, we create a "country_id" column. In the HR dataset, it corresponds to the interaction Species/Sex/Country/Home range method (MCP or KDE). In the PD dataset, it corresponds to the interaction Species/Country.
+
+```{r}
+HRmean$country_id <- paste(HRmean$Species, HRmean$Sex, HRmean$Country, HRmean$hrm, sep = "_")
+popHR <- unique(HRmean$country_id)  #All the identities
+PD$country_id <- paste(PD$Species, PD$Country, sep = "_")
+popPD <- unique(PD$country_id)
+```
+
+We check that the countries are written the same way in HR and PD datasets.
+
+```{r}
+sort(unique(c(HRmean$Country, PD$Country)))
+```
+
+# Global averaging
+
+For each species in each country, we will have a maximum of 4 HRS/PD pairs: female/male x MCP/KDE.
+
+```{r}
+colnames(HRmean)
+```
+
+```{r}
+#We create a baseline table. 1 row is 1 country-identity.
+list.a <- lapply(popHR, function(id){
+  return (
+    unique(HRmean[HRmean$country_id == id, c("country_id", "Species", "Sex", "Country", "hrm")])
+  )
+})
+HR.base.a <- bind_rows(list.a)
+HR.base.a
+```
+
+Aggregating HR + environmental parameters + study period for each country.
+
+```{r}
+#Parameters we will aggregate using the "mean" function
+parameters_mean <- c("hr", "abm_sex", "yearStartHR", "yearEndHR", "npp", "ele", "hfi", "hpd", "rd", "fr", "ps", "cr", "rodr", "artr", "Buffer_area_km2")
+
+#This function runs through the parameters 1 by 1. For each parameter, it returns a vector = 1 mean value for each species/country/sex/home range method.
+l.means.a <- lapply(parameters_mean, function(param){
+  mean_param <- tapply(HRmean[[param]],
+                               HRmean$country_id,
+                          mean, na.rm = T)
+  return (mean_param)
+})
+
+#Let's merge the values of all the variables.
+df.a <- do.call(cbind, l.means.a)
+colnames(df.a) = parameters_mean
+df.a <- data.frame(country_id = rownames(df.a), df.a)
+rownames(df.a) = NULL
+df.a
+```
+
+```{r}
+#Parameters we will aggregate without the "mean" function
+
+#The number of individual HR sampled per country
+nb_individualsHR <- aggregate(list(nb_individualsHR = HRmean$nb_individuals), list(country_id = HRmean$country_id), sum)
+
+#Number of populations per country
+nb_popHR <- aggregate(list(nb_popHR = HRmean$hr), list(country_id = HRmean$country_id), length)
+```
+
+```{r}
+#Let's merge all these informations into a sigle dataframe.
+
+Merge <- function(x,y){
+  df <- merge(x,y, by = "country_id", all.x = TRUE, all.y = TRUE)
+  return(df)
+}
+
+HR.a <- Reduce(Merge, list(HR.base.a, df.a, nb_individualsHR, nb_popHR))
+HR.a
+```
+
+Let's do the same for the PD dataset.
+
+```{r}
+colnames(PD)
+```
+
+```{r}
+#Baseline table
+
+list.PD.a <- lapply(popPD, function(id){
+  return(unique(PD[PD$country_id == id, c("country_id", "Species", "Country")]))
+})
+PD.base.a <- bind_rows(list.PD.a)
+PD.base.a
+```
+
+```{r}
+#Let's aggregate density + study period using the 'mean' function
+
+parameters_mean <- c("Density", "yearStartPD", "yearEndPD", "sigma") #(in fact sigma is not necessary for the current analysis)
+
+l.means.PD.a <- lapply(parameters_mean, function(param){
+  mean_param <- tapply(PD[[param]],
+                               PD$country_id,
+                          mean)
+  return (mean_param)
+})
+
+#Bind columns
+df.PD.a <- do.call(cbind, l.means.PD.a)
+colnames(df.PD.a) <- parameters_mean
+df.PD.a <- data.frame(country_id = rownames(df.PD.a), df.PD.a)
+rownames(df.PD.a) = NULL
+df.PD.a
+```
+
+```{r}
+#Let's compute the number of populations sampled
+
+nb_popPD <- aggregate(list(nb_popPD = PD$Density), list(country_id = PD$country_id), length)
+nb_popPD
+```
+
+```{r}
+#Again, let's merge these features into a single dataframe.
+
+Merge <- function(x,y){
+  df <- merge(x,y, by = "country_id", all.x = TRUE, all.y = TRUE)
+  return(df)
+}
+
+PD.a <- Reduce(Merge, list(PD.base.a, df.PD.a, nb_popPD))
+PD.a
+
+```
+
+This is the country / global averaging dataset
+
+```{r}
+HRPD.a <- inner_join(HR.a, PD.a, by = join_by("Species", "Country"))
+HRPD.a
+```
+
+To account for the variability in sampling effort among countries, we weight each HRS/PD pair according to the number of PD records and the number of HRS records represented.
+
+```{r}
+fun_weights <- function(nbHR, nbPD){
+  #nbHR and nbPD are two vectors
+  scHR <- scale(nbHR)
+  scHR = scHR - min(scHR) + 1 #+1 to give a minimum weight of 1 to populations with only 1 observation.
+  scPD <- scale(nbPD)
+  scPD <- scPD - min(scPD) + 1
+  
+  return (scHR * scPD) #Multiplication enables to give more weight to dyads with both high PD sample size AND high HR sample size
+}
+
+
+HRPD.a$weightsMLM <- fun_weights(HRPD.a$nb_individualsHR, HRPD.a$nb_popPD)
+HRPD.a
+```
+
+```{r}
+write.csv(HRPD.a, here("Outputs", "HR-PD-Country_1-average-HR-and-PD.csv"), row.names = FALSE)
+```
+
+# Spatio-temporal averaging
+
+```{r}
+#First let's consider only the couples "Species/Country" which are common among the 2 datasets
+
+SpHR <- unique(interaction(HRmean$Species, HRmean$Country, sep = "_"))
+SpPD <- unique(interaction(PD$Species, PD$Country, sep = "_"))
+
+#We select those which are common
+CommSp <- SpHR[SpHR %in% SpPD]
+#CommSp <- SpPD[SpPD %in% SpHR] #Same thing
+
+#one example
+SpeciesCountry <- CommSp[9]
+```
+
+```{r}
+#We create a function which calculates the weighted mean for a given parameter (PD, but also the study period)
+calcul_weighted_mean <- function(param, tableurHR, tableurPD, matrice_weights){
+    result <- sapply(1 : nrow(tableurHR), function(i){
+    values <- tableurPD[[param]]
+    weig <- matrice_weights[,i]
+    
+    if (all(weig == 0) | sum(weig == Inf | sum(weig == -Inf) | all(is.na(weig)))){
+      weig <- rep(1, length(weig))
+      } #To avoid returning NaN in weighted.mean
+    
+    return(weighted.mean(x = values, w = weig))
+  })
+   return (result)
+}
+   
+```
+
+The function CountryMatching is similar to InClusterMatching and performs spatio-temporal averaging.
+
+```{r}
+CountryMatching <- function(SpeciesCountry){
+  Species <- strsplit(as.character(SpeciesCountry), split = "_")[[1]][1]
+  Country <- strsplit(as.character(SpeciesCountry), split = "_")[[1]][2]
+  
+  tabHR <- HRmean[HRmean$Species == Species & HRmean$Country == Country,]
+  tabPD <- PD[PD$Species == Species & PD$Country == Country,]
+  
+  #Spatial distance
+  distances_spatiales <- geosphere::distm(tabPD[, c("Longitude", "Latitude")],
+                                          tabHR[, c("Longitude", "Latitude")]) #1 row per PD estimate, 1 column per HR estimate
+  #If there is a NA, we replace it by the maximum distance observed
+  distances_spatiales[which(is.na(distances_spatiales))] <- max(distances_spatiales[!is.na(distances_spatiales)])
+  #Let's normalize the distances
+  moy.sp <- mean(distances_spatiales)
+  std.sp <- sd(distances_spatiales)
+  if (std.sp != 0 & !is.na(std.sp)){ # Warning: if values are constant, std = 0. If there is only 1 value, std = NA. In that case, we do not normalize because there is no discrimination based on spatial distance. It is the case when several studies were conducted at the very same location but at different years.
+    distances_spatiales <- (distances_spatiales-moy.sp)/std.sp
+  }
+  
+
+  #Temporal distance
+  distances_temporelles <- sapply(1:nrow(tabHR), function(i){
+    yearStartHR <- tabHR$yearStart[i]
+    yearEndHR <- tabHR$yearEnd[i]
+    #Let's compute the distance with all the localities where we have PD
+    distances_temporelles.i <- sapply(1:nrow(tabPD), function(j){
+      yearStartPD <- tabPD$yearStart[j]
+      yearEndPD <- tabPD$yearEnd[j]
+      distance.i_j <- sqrt( (yearStartHR - yearStartPD)**2 + (yearEndHR - yearEndPD)**2 ) #It is the Euclidian distance
+      return(distance.i_j)
+    })
+    return(distances_temporelles.i)
+  })
+  #If there is a NA, we replace it by the maximum temporal distance
+  distances_temporelles[which(is.na(distances_temporelles))] <- max(distances_temporelles[!is.na(distances_temporelles)])
+  #Let's normalize the temporal distances.
+  moy.te <- mean(distances_temporelles)
+  std.te <- sd(distances_temporelles)
+  if (std.te !=0 & !is.na(std.te)){ #Idem
+    distances_temporelles <- (distances_temporelles-moy.te)/std.te
+  }
+  
+  #Temporal overlap
+  dist_overlap <- sapply(1:nrow(tabHR), function(i){
+    yearStartHR <- tabHR$yearStart[i]
+    yearEndHR <- tabHR$yearEnd[i]
+    
+    #What is the overlap?
+    dist_overlap.i <- sapply(1:nrow(tabPD), function(j){
+      yearStartPD <- tabPD$yearStart[j]
+      yearEndPD <- tabPD$yearEnd[j]
+      
+      #If there is any missing value, we bypass this stage
+      if (any(is.na(c(yearStartHR, yearEndHR, yearStartPD, yearEndPD)))){
+        prop_overlap <- 0
+      }
+      #There are 4 situations in which the 2 periods overlap
+      # HR ------------
+      # PD        -----------
+      else if (yearEndHR >= yearStartPD & yearEndHR <= yearEndPD & yearStartHR <= yearStartPD){
+        duration_ov <- yearEndHR - yearStartPD
+        prop_overlap <- 2 * duration_ov / (yearEndPD - yearStartPD + yearEndHR - yearStartHR)
+      }
+      # HR         -----------
+      # PD       -------------------
+      else if (yearEndHR <= yearEndPD & yearStartHR >= yearStartPD){
+        duration_ov <- yearEndHR - yearStartHR
+        prop_overlap <- 2 * duration_ov / (yearEndPD - yearStartPD + yearEndHR - yearStartHR)
+      }
+      # HR ------------------------------
+      # PD            ------------
+      else if (yearEndHR >= yearEndPD & yearStartHR <= yearStartPD){
+        duration_ov <- yearEndPD - yearStartPD
+        prop_overlap <- 2 * duration_ov / (yearEndPD - yearStartPD + yearEndHR - yearStartHR)
+      }
+      # HR              ---------
+      # PD     ------------
+      else if (yearStartHR <= yearEndPD & yearStartHR >= yearStartPD & yearEndHR >= yearEndPD){
+        duration_ov <- yearEndPD - yearStartHR
+        prop_overlap <- 2 * duration_ov / (yearEndPD - yearStartPD + yearEndHR - yearStartHR)
+      } else { prop_overlap <- 0}
+      
+      return(1 - prop_overlap) #dist_overlap = 1 - overlap
+    })
+    return(dist_overlap.i)
+  })
+  #If there is a NA, we replace it by the minimum overlap (= 1)
+  dist_overlap[which(is.na(dist_overlap))] <- 1
+  
+  #Sum of distances. Each column corresponds to 1 locality for HR estimates. Each row corresponds to 1 locality for PD estimates. We suggest to give 2 times more importance to spatial distance than temporal and overlap distances (so 4/2 ratio).
+  
+  distances <- 4 * distances_spatiales + distances_temporelles + dist_overlap
+  
+  #Warning: if there is only 1 value for PD estimate, then it returns a single list, which has to be converted into a matrix
+  
+  if (!is.matrix(distances)){ distances <- as.matrix(t(distances)) }
+  
+  # We want to create a weight matrix. To have only positive values and emphasis the importance of close localities, we will use the exponential relationship:
+  
+  mat_weights <- 2^(-(distances)) #Weight = 2^-(4*sD + tD + (1 - Overlap))
+  
+  #Warning, there can be non-desired values, like Inf, NA or 0. 0 occurs when distances are too large
+  if(all(mat_weights == 0) | all(mat_weights == Inf) |  all(mat_weights == -Inf) | all(is.na(mat_weights))){
+    mat_weights <- matrix(1, nrow = nrow(mat_weights), ncol = ncol(mat_weights)) 
+  }
+  
+  #Now let's compute the average PD and the average study periods for one dyad
+  PD_average <- calcul_weighted_mean("Density", tabHR, tabPD, mat_weights)
+  yearStartPD <- calcul_weighted_mean("yearStartPD", tabHR, tabPD, mat_weights)
+  yearEndPD <- calcul_weighted_mean("yearEndPD", tabHR, tabPD, mat_weights)
+  
+  
+  #How many PD estimates significantly contributed to the calculation (that is, at least 5% compared to the maximum weight)?
+  nb_popPD_5percent <- sapply(1 : nrow(tabHR), function(i){
+    weig <- mat_weights[,i]
+    significant_contributions <- weig > max(weig) * 0.05
+    return (sum(significant_contributions))
+  })
+  
+  #Which are the populations which contributes significantly?
+  id_popPD_5percent <- sapply(1 : nrow(tabHR), function(i){
+    weig <- mat_weights[,i]
+    significant_contributors <- tabPD$pop_id[which(weig > max(weig) * 0.05)]
+    return (paste(significant_contributors, collapse = " "))
+  })
+  
+  tabTOT <- data.frame(tabHR, Density = PD_average, yearStartPD = yearStartPD, yearEndPD = yearEndPD, nb_popPD_5percent = nb_popPD_5percent, id_popPD_5percent = id_popPD_5percent)
+  
+  return(tabTOT)
+}
+```
+
+```{r}
+for (i in 1:length(CommSp)){
+  sp <- CommSp[i]
+  print(paste(i, sp))
+  print(CountryMatching(sp))
+}
+```
+
+```{r}
+list.e <- lapply(CommSp, CountryMatching)
+HRPD.e <- bind_rows(list.e)
+```
+
+Assign weights.
+
+```{r}
+HRPD.e$weightsMLM <- fun_weights(HRPD.e$nb_individuals, HRPD.e$nb_popPD_5percent)
+HRPD.e
+```
+
+```{r}
+write.csv(HRPD.e, here("Outputs", "HR-PD-Country_closest_averaged.csv"), row.names = F)
+```
+
+# Temporal distance
+
+```{r}
+Time_gap <- function(df){
+  a <- mean(abs(df$yearStartHR - df$yearStartPD), na.rm = TRUE)
+  b <- mean(abs(df$yearEndHR - df$yearEndPD), na.rm = TRUE)
+  c <- median(abs(df$yearStartHR - df$yearStartPD), na.rm = TRUE)
+  d <- median(abs(df$yearEndHR - df$yearEndPD), na.rm = TRUE)
+  retour <- data.frame(Mean_absolute_distance = c(a,b,(a+b)/2), Median_absolute_distance = c(c,d, (c+d)/2))
+  rownames(retour) <- c("Study start", "Study end", "Total")
+  return(retour)
+}
+```
+
+```{r}
+Time_gap(HRPD.a)
+```
+
+```{r}
+Time_gap(HRPD.e)
+```

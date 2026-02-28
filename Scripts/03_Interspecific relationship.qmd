@@ -1,0 +1,388 @@
+---
+title: "Interspecifique"
+format: html
+editor: visual
+---
+
+```{r}
+library(here)
+library(tidyverse)
+library(readxl)
+library(nlme)
+library(MuMIn)
+```
+
+```{r}
+PD <- read.csv(here("data", "databaseCT_2025_06_30.csv"))
+PD <- PD[PD$TypeofDensity == "SECR",] # Do not forget to remove non-SECR methods
+PD <- rename(PD, c("Latitude" = "N.Y.lat", "Longitude" = "E.X.long", "Species" = "Sname", "Density" = "DensityPrincipal"))
+PD$Latitude <- as.numeric(PD$Latitude)
+
+HRtot <- read_xlsx(here("data", "Felids_home_range_data_species_2025_05_02.xlsx"))
+```
+
+Which species are present in both datasets?
+
+```{r}
+spPD <- unique(PD$Species)
+spHR <- unique(HRtot$Species)
+commSP <- spHR[spHR %in% spPD]
+#commSP <- intersect(spHR, spPD) # idem
+commSP
+```
+
+We only keep those species.
+
+```{r}
+HR <- HRtot[HRtot$Species %in%commSP,]
+PD <- PD[PD$Species %in%commSP,]
+```
+
+Let's sort the species according to their body mass.
+
+```{r}
+bmspecies <- tapply(HR$abm_sex, HR$Species, mean)
+sp_ordered <- names(sort(bmspecies))
+```
+
+# Information for species before merging (i)
+
+Number of PD records.
+
+```{r}
+nbPDrecords <- tapply(PD$Density, PD$Species, length)
+nbPDrecords <- nbPDrecords[sp_ordered]
+```
+
+Number of HR individual records.
+
+```{r}
+nbHRrecords <- tapply(HR$hr, HR$Species, length)
+nbHRrecords <- nbHRrecords[sp_ordered]
+#write.csv(nbHRrecords, here("HRrecords.csv"))
+```
+
+Number of HR population records.
+
+```{r}
+HRmean <- read.csv(here("Outputs", "Home_range_means.csv"))
+HRmean <- HRmean[HRmean$Species %in% commSP,]
+
+nbHRpop <- tapply(HRmean$hr, HRmean$Species, length)
+nbHRpop <- nbHRpop[sp_ordered]
+#write.csv(nbHRpop, here("HRrecords_pop.csv"))
+```
+
+# Map of the data points
+
+```{r}
+library(ggmap)
+#register_stadiamaps("I cannot share it to you", write = FALSE)
+world <- map_data("world", wrap = c(-180,180))
+world <- world[-which(world$region == "Antarctica"),]
+```
+
+```{r}
+basemap <- ggplot(world) +
+  geom_polygon(aes(x = long, y = lat, group = group),
+               fill = "white", colour = "lightgrey", linewidth = 0.3) + #To draw the countries
+  theme(panel.background = element_rect(fill = "lightblue1"),
+        panel.grid = element_blank(),
+        legend.background = element_blank(),
+        legend.text = element_text(size = 15),
+        legend.title = element_blank()) #For the ocean
+basemap
+#panel.background=element_rect(fill="lightskyblue1")
+```
+
+```{r}
+#Species representation
+palette <- colorRampPalette(c("green", "purple", "red"))
+
+#Let's sort species according to their body mass
+HR$Species <- factor(HR$Species, levels = sp_ordered)
+
+colors <- palette(length(sp_ordered))
+```
+
+```{r}
+basemap + geom_point(data = HR, mapping = aes(x = Longitude, y = Latitude, col = Species), shape = 3) +
+  geom_point(data = PD, mapping = aes(x = Longitude, y = Latitude, col = Species), shape = 1) +
+  scale_color_manual(values = colors) +
+  ggsave(here("Outputs", "Map of HRS and PD data points.svg"), height = 7, width = 16)
+```
+
+# Interspecific relationship between HRS and PD
+
+## Without Lynx pardinus
+
+*Lynx pardinus* was endangered during the time of the study, and was thus considered an outlier.
+
+```{r}
+#Median HRS and PD per species
+medHR <- aggregate(list(hr = HR$hr), list(Species = HR$Species), median)
+medPD <- aggregate(list(Density = PD$Density), list(Species = PD$Species), median)
+```
+
+```{r}
+HRPDsp <- merge(medHR, medPD, by = "Species")
+HRPDsp
+```
+
+```{r}
+#Remove Lynx pardinus
+HRPDsp2 <- HRPDsp[!HRPDsp$Species == "Lynx pardinus",]
+HRPDsp2
+```
+
+### Simple linear model
+
+```{r}
+lm1 <- lm(log10(HRPDsp2$hr) ~ log10(HRPDsp2$Density))
+summary(lm1)
+```
+
+```{r}
+ggplot(data = HRPDsp2) +
+  geom_point(aes(x = Density, y = hr), size = 6) +
+  geom_abline(slope = lm1$coefficients[2], intercept = lm1$coefficients[1], lwd = 2) +
+  scale_x_log10() +
+  scale_y_log10() +
+  xlab("Population density (ind/km2)") +
+  ylab("Home range size (km2)") +
+  theme_classic() +
+  theme(axis.text = element_text(size = 20), axis.title = element_text(size = 30))
+```
+
+But are the assumptions met?
+
+```{r}
+hist(lm1$residuals, main = paste("Normality of residuals? Shapiro test p =", shapiro.test(lm1$residuals)$p.value))
+```
+
+```{r}
+plot(lm1$residuals ~ lm1$fitted.values, main = paste("Homogeneity of residuals? Breush-Pagan test p =", performance::check_heteroscedasticity(lm1)[1]))
+```
+
+The residuals are not homogeneous. We cannot use a simple linear regression.
+
+### GLS
+
+The generalized least square method (GLS) allows the residual variance to depend on the value of the predictor.
+
+Several variance structure can be used (Zuur et al., 2009). We will not use the varPower structure because here, the covariate (logPD) can take a zero value. We will thus compare varConstPower and varExp.
+
+```{r}
+gls1 <- gls(log10(hr) ~ log10(Density), weights = varExp(form = ~ log10(Density)), data = HRPDsp2)
+gls2 <- gls(log10(hr) ~ log10(Density), weights = varConstPower(form = ~ log10(Density)), data = HRPDsp2)
+AICc(gls1, gls2)
+
+```
+
+We thus select the varExp variance structure (deltaAICc = 2.5 ).
+
+```{r}
+summary(gls1)
+```
+
+Model validation: normality and standardized residuals (Zuur et al., 2009)
+
+```{r}
+Residuals <- resid(gls1, type = "normalized")
+Fitted <- gls1$fitted
+```
+
+Normality
+
+```{r}
+hist(Residuals, main = paste("Normality of standardized residuals? Shapiro test p =", shapiro.test(Residuals)$p.value))
+```
+
+-\> Assumption verified.
+
+Homoscedasticity
+
+```{r}
+plot(Residuals ~ Fitted, main = paste("Homogeneity of standardized residuals? Breush-Pagan test p =", performance::check_heteroscedasticity(gls1)[1]))
+#The same graph as plot(gls1)
+```
+
+-\> Assumtion verified
+
+Graphical representation.
+
+```{r}
+gls1$coefficients
+```
+
+```{r}
+int <- gls1$coefficients[1]
+sl <- gls1$coefficients[2]
+```
+
+```{r}
+HRmean <- read.csv(here("Outputs", "Home_range_means.csv"))
+HRmean2 <- HRmean[HRmean$Species %in% HRPDsp$Species, ]
+#Species representation
+palette <- colorRampPalette(c("green", "purple", "red"))
+
+#Let's sort species according to their body mass
+HRPDsp2$Species <- factor(HRPDsp2$Species, levels = sp_ordered)
+
+#We assign a color for each species (the same as for the map), and then we remove Lynx pardinus
+colors <- palette(length(sp_ordered))
+colors2 <- colors[!sp_ordered == "Lynx pardinus"] #We just remove Lynx pardinus
+```
+
+```{r}
+ggplot(data = HRPDsp2) +
+  geom_point(aes(x = Density, y = hr, col = Species), size = 6) +
+  geom_abline(slope = sl, intercept = int, lwd = 2) +
+  scale_x_log10() +
+  scale_y_log10() +
+  scale_color_manual(values = colors2) +
+  xlab("Population density (ind/100km²)") +
+  ylab("Home range size (km²)") +
+  theme_classic() +
+  theme(axis.text = element_text(size = 20), axis.title = element_text(size = 30))
+  ggsave(here("Outputs", "Interspecific.svg"), height = 7, width = 15)
+```
+
+## With Lynx pardinus
+
+```{r}
+lm2 <- lm(log10(HRPDsp$hr) ~ log10(HRPDsp$Density))
+summary(lm2)
+```
+
+Assumptions.
+
+```{r}
+hist(lm2$residuals, main = paste("Normality of residuals? Shapiro test p =", shapiro.test(lm2$residuals)$p.value))
+```
+
+```{r}
+plot(lm2$residuals ~ lm2$fitted.values, main = paste("Homogeneity of residuals? Breush-Pagan test p =", performance::check_heteroscedasticity(lm2)[1]))
+```
+
+-\> The assumptions are verified.
+
+```{r}
+lm2$coefficients
+int <- lm2$coefficients[1]
+sl <- lm2$coefficients[2]
+```
+
+Graphical representation
+
+```{r}
+ggplot(data = HRPDsp, mapping = aes(x = Density, y = hr)) +
+  geom_point(size = 6) +
+  geom_abline(slope = sl, intercept = int, lwd = 2) +
+  scale_x_log10() +
+  scale_y_log10() +
+  xlab("Population density (ind/100km2)") +
+  ylab("Home range size (km2)") +
+  theme_classic() +
+  theme(axis.text = element_text(size = 20), axis.title = element_text(size = 30)) +
+  ggsave(here("Outputs", "Interspecific_with_pardinus.svg"), height = 7, width = 12)
+```
+
+# Detection of phylogenetic inerty
+
+```{r}
+library(ape)
+library(phytools)
+```
+
+```{r}
+#Load the phylogenetic tree
+
+phylo <- read.tree(here("data", "Felidae_li_divtime.tre"))
+
+#Let's remove the "_" in the species names
+
+phylo$tip.label <- gsub("_", " ", x = phylo$tip.label)
+
+#Let's calculate the phylogenetic signal in HRS
+hr <- setNames(medHR$hr, medHR$Species)
+phy_res_hr <- phylosig(phylo, hr, method = "lambda", test = TRUE)
+phy_res_hr
+```
+
+```{r}
+#Phylogenetic signal in PD
+pd <- setNames(medPD$Density, medPD$Species)
+
+phy_res_pd <- phylosig(phylo, pd, method = "lambda", test = TRUE)
+phy_res_pd
+```
+
+=\> No significant signal detected.
+
+# Relationship with body mass
+
+```{r}
+mass_per_sex <- tapply(HR$abm_sex, interaction(HR$Species, HR$Sex, sep = "_"), FUN = unique)
+mass_per_sex <- data.frame(SpSex = names(mass_per_sex), bm = mass_per_sex)
+mass_per_sex <- na.omit(mass_per_sex)
+mass_per_sex <- separate(mass_per_sex, col = "SpSex", into = c("Species", "Sex"), sep = "_")
+mass_per_sex
+```
+
+```{r}
+#We take the mean value per species
+Body_mass_species <- aggregate(bm ~ Species, FUN = mean, data = mass_per_sex)
+Body_mass_species
+```
+
+```{r}
+HRPDBM <- merge(HRPDsp2, Body_mass_species, by = "Species")
+HRPDBM
+```
+
+```{r}
+#log-transformation of body mass, HRS and PD
+logHRPDBM <- HRPDBM
+logHRPDBM[,2:4] <- log10(HRPDBM[,2:4])
+logHRPDBM
+```
+
+Correlation between HRS, PD and body mass
+
+```{r}
+corBM <- cor(logHRPDBM[,2:4], method = "spearman")
+rownames(corBM) = c("HR", "PD", "Body mass")
+colnames(corBM) = c("HR", "PD", "Body mass")
+
+corBM
+```
+
+Is PD confounded with body mass?
+
+```{r}
+lm3 <- lm(logHRPDBM$hr ~ logHRPDBM$Density + logHRPDBM$bm) #without interaction
+lm4 <- lm(logHRPDBM$hr ~ logHRPDBM$Density * logHRPDBM$bm) #with interaction
+
+```
+
+```{r}
+(AICc(lm3))
+(AICc(lm4))
+(AICc(lm4) - AICc(lm3))
+```
+
+The model without interaction is more parsimonious (delta AICc = 3.1).
+
+```{r}
+hist(lm3$residuals, main = paste("Normality of residuals? Shapiro test p =", shapiro.test(lm3$residuals)$p.value))
+```
+
+```{r}
+plot(lm3$residuals ~ lm3$fitted.values, main = paste("Homogeneity of residuals? Breush-Pagan test p =", performance::check_heteroscedasticity(lm3)[1]))
+
+```
+
+```{r}
+summary(lm3)
+```

@@ -1,0 +1,2 @@
+This is the R notebook and the datasets used for the following publication: "Home range size and population density are negatively correlated in wild felids globally", by Noé Bugaud, Stefano Anile, Arthemis Moraru, and Sébastien Devillard.
+

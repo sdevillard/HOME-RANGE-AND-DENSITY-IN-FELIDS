@@ -1,0 +1,822 @@
+---
+title: "Cluster approach"
+format: pdf
+editor: visual
+---
+
+```{r}
+library(here)
+library(tidyverse)
+library(geosphere)
+```
+
+```{r}
+HRmean <- read.csv(here("Outputs", "Home_range_means.csv"))
+PDt <- read.csv(here("Outputs", "Population-density.csv"))
+PDt$Latitude <- as.numeric(PDt$Latitude)
+```
+
+We will only consider data where Latitude and Longitude are present, and only SECR records.
+
+```{r}
+is.latitude.longitude <- complete.cases(PDt[,c("Latitude", "Longitude")])
+PD<- PDt[is.latitude.longitude,]
+
+PD <- PD |>
+  filter(TypeofDensity == "SECR")
+
+```
+
+Which species are present in both datasets?
+
+```{r}
+allSP <- unique(HRmean$Species[HRmean$Species %in% PD$Species])
+allSP
+```
+
+# Formation of clusters
+
+## Example with one species
+
+```{r}
+sp <- allSP[2]
+```
+
+```{r}
+HR.i <- HRmean[HRmean$Species == sp,]
+PD.i <- PD[PD$Species == sp,]
+```
+
+For clustering, we initially group all the HRS and PD data points into a single dataset.
+
+```{r}
+HRPD.i <- rbind(HR.i[, c("Latitude", "Longitude")], PD.i[, c("Latitude", "Longitude")])
+```
+
+We apply K-means using HRS estimates as initial centroids. Be careful, the initial centroids must be distinct (hence "unique").
+
+```{r}
+clustHRcentroid <- kmeans(x=HRPD.i, centers = unique(HR.i[, c("Latitude", "Longitude")]))
+#clustHRcentroid$cluster gives the identity of the cluster associated with each point
+```
+
+Let's copy the cluster name for each population in the HRS table (HR.i) and the PD table (PD.i).
+
+```{r}
+HR.i$clustHR <- clustHRcentroid$cluster[1:nrow(HR.i)] #The first identities correspond to HR dataset
+PD.i$clustHR <- clustHRcentroid$cluster[(nrow(HR.i) + 1):nrow(HRPD.i) ]
+```
+
+Idem, but PD estimates are initial centroids.
+
+```{r}
+clustPDcentroid <- kmeans(x = HRPD.i, centers = unique(PD.i[, c("Latitude", "Longitude")]))
+
+HR.i$clustPD <- clustPDcentroid$cluster[1:nrow(HR.i)]
+PD.i$clustPD <- clustPDcentroid$cluster[(nrow(HR.i) + 1):nrow(HRPD.i)]
+(HR.i)
+(PD.i)
+```
+
+In fact, some clusters belong to "orphan clusters". It means they contain only PD or HRS estimates. Each HRS point belonging to an orphan cluster will be assigned to the cluster of the nearest PD point. Each PD point which belongs to an orphan cluster will be assigned to the cluster of the nearest HRS data point. So we have to: (1) Calculate the distance to, and the identity of the nearest point. The "nearest" point is, for HRS estimates, the nearest PD estimate. For PD estimates,it is the nearest HRS estimate.
+
+```{r}
+#Let's compute the distance between HRS locations and PD locations. We only compute distances between points of different origins.
+
+xx <- HR.i[,c("Longitude", "Latitude")]
+yy <- PD.i[,c("Longitude", "Latitude")]
+
+distances <- distm(xx,yy) #The advantage of using distm from geosphere is that it automatically converts differences of Latitude/longitude into distances in meters
+
+#We get both the identity and the distance to the nearest point. 1 row per HRS estimate.
+HR.i$min.distance <- apply(distances, 1, min)
+PD.i$min.distance <- apply(distances, 2, min)
+
+#Which is the closest point?
+HR.i$min.id <- apply(distances, 1, which.min)
+PD.i$min.id <- apply(distances, 2, which.min)
+
+(HR.i)
+(PD.i)
+```
+
+(2) Detect the orphan clusters. As we will have to update this information each time we change the cluster of a given point, let's create a generic function to get this information. One function for clusters made with HRS as initial centroids (the first), and another function for clusters made with PD as initial centroids (the second one).
+
+```{r}
+orphelinHR <- function(){
+  return(
+    unique(c(
+  HR.i[ !(HR.i$clustHR %in% PD.i$clustHR), "clustHR" ], #Clusters in HR.i not in PD.i
+  PD.i[ !(PD.i$clustHR %in% HR.i$clustHR), "clustHR"] #Clusters in PD.i not in HR.i
+    ))
+  )
+}
+
+orphelinPD <- function(){
+  return(
+    unique(c(
+  HR.i[ !(HR.i$clustPD %in% PD.i$clustPD), "clustPD" ], #Clusters in HR nos present in PD
+  PD.i[ !(PD.i$clustPD %in% HR.i$clustPD), "clustPD"]
+    ))
+  )
+}
+
+#Initialize
+orphelin_clusters_HRcentroids <- orphelinHR()
+orphelin_clusters_PDcentroids <- orphelinPD()
+```
+
+We just keep the points which are in an orphan cluster and we assign them the cluster of their nearest point. However, we must update the clusters after each modification. Otherwise, the following situation can occur:
+
+-   A and B are orphan clusters
+
+-   Data points from A join B
+
+-   But data points initially present in B join another cluster, C.
+
+-   So B remains an orphan cluster, and is formed by the data points initially present in A.
+
+    Hence the importance of updating. If the distance between B and C is lower than the distance between A and B, then it is preferable to first assign B to C, instead of assigning A to B. Indeed, we avoid creating clusters with distant points first (A,B). So we will sort all the data points (PD or HRS) according to the distance of the nearest point.
+
+```{r}
+#Procedure : (1) extract all the populations
+
+pops <- c(HR.i$id_pop, PD.i$pop_id) #They are all the populations
+
+#(2) Sort them by their distance
+dist <- sapply(pops, function(p){
+  if (p %in% HR.i$id_pop){
+    distance <- HR.i$min.distance[HR.i$id_pop == p]
+  } else {
+    distance <- PD.i$min.distance[PD.i$pop_id == p]
+  }
+})
+
+pop_sorted <- pops[order(dist)]
+
+#(3) For each population, look if there is an assigned cluster, otherwise, assign the cluster of its closest point.
+
+for (p in pop_sorted){
+  
+  if (p %in% HR.i$id_pop){ 
+    clust <- HR.i$clustHR[HR.i$id_pop == p]
+    if (clust %in% orphelin_clusters_HRcentroids){ #Is there an assigned cluster?
+      id_closest <- HR.i$min.id[HR.i$id_pop == p] #If yes, we look at the closest point...
+      HR.i[HR.i$id_pop == p, "clustHR"] <- PD.i[id_closest, "clustHR"] #And the population takes the cluster of the closest point from the PD.i table
+      
+      #Do not forget to initialize the orphelin clusters, as explained before.
+      orphelin_clusters_HRcentroids <- orphelinHR()
+    }
+    
+  } else {
+    clust <- PD.i$clustHR[PD.i$pop_id == p]
+    if (clust %in% orphelin_clusters_HRcentroids){
+      id_closest <- PD.i$min.id[PD.i$pop_id == p]
+      PD.i[PD.i$pop_id == p, "clustHR"] <- HR.i[id_closest, "clustHR"]
+      orphelin_clusters_HRcentroids <- orphelinHR()
+    }
+  }
+  
+}
+
+#The same for PD-based clusters
+
+for (p in pop_sorted){
+  
+  if (p %in% HR.i$id_pop){ 
+    clust <- HR.i$clustPD[HR.i$id_pop == p]
+    if (clust %in% orphelin_clusters_PDcentroids){
+      id_closest <- HR.i$min.id[HR.i$id_pop == p]
+      HR.i[HR.i$id_pop == p, "clustPD"] <- PD.i[id_closest, "clustPD"]
+      orphelin_clusters_PDcentroids <- orphelinPD()
+    }
+    
+  } else {
+    clust <- PD.i$clustPD[PD.i$pop_id == p]
+    if (clust %in% orphelin_clusters_PDcentroids){
+      id_closest <- PD.i$min.id[PD.i$pop_id == p]
+      PD.i[PD.i$pop_id == p, "clustPD"] <- HR.i[id_closest, "clustPD"]
+      orphelin_clusters_PDcentroids <- orphelinPD()
+    }
+  }
+  
+}
+
+
+
+```
+
+Then we compute the distance between each point and the centroid of its cluster.
+
+```{r}
+#Cordinates of the centroid
+centersHR <- data.frame(clustHRcentroid$centers)
+centersPD <- data.frame(clustPDcentroid$centers)
+
+HR.i$c.centroidHR <- sapply(1:nrow(HR.i), function(i){
+  clustHR <- HR.i$clustHR[i]
+  latlong <- paste(centersHR$Latitude[clustHR], "_", centersHR$Longitude[clustHR], sep = "")
+  return (latlong)
+})
+
+HR.i$c.centroidPD <- sapply(1:nrow(HR.i), function(i){
+  clustPD <- HR.i$clustPD[i]
+  latlong <- paste(centersPD$Latitude[clustPD], "_", centersPD$Longitude[clustPD], sep = "")
+  return (latlong)
+})
+
+PD.i$c.centroidHR <- sapply(1:nrow(PD.i), function(i){
+  clustHR <- PD.i$clustHR[i]
+  latlong <- paste(centersHR$Latitude[clustHR], "_", centersHR$Longitude[clustHR], sep = "")
+  return (latlong)
+})
+
+PD.i$c.centroidPD <- sapply(1:nrow(PD.i), function(i){
+  clustPD <- PD.i$clustPD[i]
+  latlong <- paste(centersPD$Latitude[clustPD], "_", centersPD$Longitude[clustPD], sep = "")
+  return (latlong)
+})
+
+
+#Distance with the centroid
+
+HR.i$d.centroidHR <- sapply(1:nrow(HR.i), function(i){
+  clustHR <- HR.i$clustHR[i]
+  distance <- geosphere :: distm(HR.i[i,c("Longitude", "Latitude")],
+                                 centersHR[clustHR, c("Longitude", "Latitude")])
+  return (as.numeric(distance))
+})
+
+HR.i$d.centroidPD <- sapply(1:nrow(HR.i), function(i){
+  clustPD <- HR.i$clustPD[i]
+  distance <- geosphere :: distm(HR.i[i,c("Longitude", "Latitude")],
+                                 centersPD[clustPD, c("Longitude", "Latitude")])
+  return (as.numeric(distance))
+})
+
+PD.i$d.centroidHR <- sapply(1:nrow(PD.i), function(i){
+  clustHR <- PD.i$clustHR[i]
+  distance <- geosphere :: distm(PD.i[i,c("Longitude", "Latitude")],
+                                 centersHR[clustHR, c("Longitude", "Latitude")])
+  return (as.numeric(distance))
+})
+
+PD.i$d.centroidPD <- sapply(1:nrow(PD.i), function(i){
+  clustPD <- PD.i$clustPD[i]
+  distance <- geosphere :: distm(PD.i[i,c("Longitude", "Latitude")],
+                                 centersPD[clustPD, c("Longitude", "Latitude")])
+  return (as.numeric(distance))
+})
+
+```
+
+Finally we rename the "clustering index" by "clustering + species", because we will create a global table for all the species.
+
+```{r}
+HR.i$clustHR <- paste(sp, HR.i$clustHR, sep = "_")
+HR.i$clustPD <- paste(sp, HR.i$clustPD, sep = "_")
+PD.i$clustHR <- paste(sp, PD.i$clustHR, sep = "_")
+PD.i$clustPD <- paste(sp, PD.i$clustPD, sep = "_")
+```
+
+```{r}
+PD.i
+```
+
+```{r}
+HR.i
+```
+
+## Automatic clustering
+
+Now let's do the same for all the species.
+
+```{r}
+#File where there is the function to import
+source(here("Scripts", "Clustering_automatic.r"))
+```
+
+```{r}
+list_clust_sp <- lapply(allSP, Clustering)
+
+list_clust_sp_HR <- lapply(1:length(allSP), function(i){
+  return(list_clust_sp[[i]][[1]])
+})
+list_clust_sp_PD <- lapply(1:length(allSP), function(i){
+  return(list_clust_sp[[i]][[2]])
+})
+
+HRclust <- bind_rows(list_clust_sp_HR)
+PDclust <- bind_rows(list_clust_sp_PD)
+```
+
+Let's check all is fine.
+
+```{r}
+print(length(unique(HRclust$clustHR)))
+print(length(unique(PDclust$clustHR)))
+```
+
+```{r}
+print(length(unique(HRclust$clustPD)))
+print(length(unique(PDclust$clustPD)))
+```
+
+Do HR and PD datasets have the same clusters names?
+
+```{r}
+unique(HRclust$clustHR)[!(unique(HRclust$clustHR) %in% unique(PDclust$clustHR))]
+```
+
+```{r}
+unique(PDclust$clustHR)[!(unique(PDclust$clustHR) %in% unique(HRclust$clustHR))]
+```
+
+```{r}
+unique(HRclust$clustPD)[!(unique(HRclust$clustPD) %in% unique(PDclust$clustPD))]
+```
+
+```{r}
+unique(PDclust$clustPD)[!(unique(PDclust$clustPD) %in% unique(HRclust$clustPD))]
+```
+
+There is no problem! All clusters are present in both datasets.
+
+How many clusters belong to several countries?
+
+```{r}
+contin <- table(PDclust$clustPD, PDclust$Country)
+how_many <- apply(contin, MARGIN = 1, function(i){
+  non_zero_cases <- i != 0
+  return(sum(non_zero_cases))
+})
+how_many[how_many > 1]
+```
+
+# Merging
+
+```{r}
+HRclust
+```
+
+```{r}
+PDclust
+```
+
+Let's remove the observations which do not fall into the species median dispersal range.
+
+We will apply the same process for clusters created from HRS centroids an PD centroids, and then choose the centroids giving the highest number of data points. To avoid copying the code twice, I create a variable, called "wclust".
+
+```{r}
+wclust <- "clustPD"
+wd.centroid <- "d.centroidPD"
+wc.centroid <- "c.centroidPD"
+
+#wclust <- "clustHR"
+#wd.centroid <- "d.centroidHR"
+#wc.centroid <- "c.centroidHR"
+```
+
+```{r}
+HR <- HRclust[HRclust[[wd.centroid]] < HRclust$Disp_median*1000, ] #Disp_median is given in km, d.centroid is given in meters
+
+#The same for PD dataset. Let's add this information on the PD dataset
+
+Disp_per_species <- aggregate(list(Disp_median = HRclust$Disp_median), list(Species = HRclust$Species), unique)
+
+PDclust$Disp_median <- apply(PDclust, 1, function(i){
+  sp <- as.character(i["Species"])
+  return( Disp_per_species[Disp_per_species$Species == sp, "Disp_median"]) 
+})
+
+PD <- PDclust[PDclust[[wd.centroid]] < PDclust$Disp_median*1000, ]
+
+PD
+```
+
+## Global averaging
+
+For each cluster, we will group together the population HRS estimates according to sex and HRS calculation method. This interaction will be noted as "identity_cluster".
+
+```{r}
+HR$id_clust <- paste(HR[[wclust]], HR$Sex, HR$hrm, sep = "_")
+
+print(length(HR$id_clust))
+popHR <- unique(HR$id_clust)
+print(length(popHR))
+
+```
+
+```{r}
+PD$id_clust <- PD[[wclust]]
+popPD <- unique(PD$id_clust)
+print(length(PD$id_clust))
+print(length(popPD))
+```
+
+We create a baseline table, with 1 row per cluster.
+
+```{r}
+list.a <- lapply(popHR, function(id){
+  return (
+    unique(HR[HR$id_clust == id, c("id_clust", "Species", "Sex", "hrm", wclust, wc.centroid)])
+  )
+})
+HR.base.a <- bind_rows(list.a)
+HR.base.a
+```
+
+```{r}
+#Parameters we will aggregate using the "mean" function
+parameters_mean <- c("hr", "abm_sex", "yearStartHR", "yearEndHR", "npp", "ele", "hfi", "hpd", "rd", "fr", "ps", "cr", "rodr", "artr", "Buffer_area_km2")
+
+l.means.a <- lapply(parameters_mean, function(param){
+  mean_param <- tapply(HR[[param]],
+                       HR$id_clust,
+                       mean)
+  return (mean_param)
+})
+df.a <- do.call(cbind, l.means.a)
+colnames(df.a) = parameters_mean
+df.a <- data.frame(id_clust = rownames(df.a), df.a)
+rownames(df.a) = NULL
+df.a
+```
+
+```{r}
+#Median dispersal
+Disp_median <- aggregate(list(Disp_median = HR$Disp_median), list(id_clust = HR$id_clust), unique)
+
+#The number of individual HRS records sampled per cluster
+nb_individualsHR <- aggregate(list(nb_individualsHR = HR$nb_individuals), list(id_clust = HR$id_clust), sum)
+
+#Number of population-level HRS values per cluster
+nb_popHR <- aggregate(list(nb_popHR = HR$hr), list(id_clust = HR$id_clust), length)
+nb_popHR
+```
+
+```{r}
+#Let's merge all of this into a sigle dataframe.
+
+Merge <- function(x,y){
+  df <- merge(x,y, by = "id_clust", all.x = TRUE, all.y = TRUE)
+  return(df)
+}
+
+HR.a <- Reduce(Merge, list(HR.base.a, df.a, Disp_median, nb_individualsHR, nb_popHR))
+HR.a
+```
+
+Let's repeat the previous procedure for the PD dataset.
+
+```{r}
+colnames(PD)
+```
+
+```{r}
+#Baseline table
+
+list.PD.a <- lapply(popPD, function(id){
+  return(unique(PD[PD$id_clust == id, c("id_clust", "Species", wclust, wc.centroid)]))
+})
+PD.base.a <- bind_rows(list.PD.a)
+PD.base.a
+```
+
+```{r}
+#Let's extract some relevant parameters
+
+parameters_mean <- c("Density", "yearStartPD", "yearEndPD")
+
+l.means.PD.a <- lapply(parameters_mean, function(param){
+  mean_param <- tapply(PD[[param]],
+                               PD$id_clust,
+                          mean, na.rm = T)
+  return (mean_param)
+})
+
+df.PD.a <- do.call(cbind, l.means.PD.a)
+colnames(df.PD.a) <- parameters_mean
+df.PD.a <- data.frame(id_clust = rownames(df.PD.a), df.PD.a)
+rownames(df.PD.a) = NULL
+df.PD.a
+```
+
+```{r}
+#Let's extract the number of populations per cluster
+
+nb_popPD <- aggregate(list(nb_popPD = PD$Density), list(id_clust = PD$id_clust), length)
+nb_popPD
+```
+
+```{r}
+#Again, let's merge all of it into a single dataset.
+
+Merge <- function(x,y){
+  df <- merge(x,y, by = "id_clust", all.x = TRUE, all.y = TRUE)
+  return(df)
+}
+
+PD.a <- Reduce(Merge, list(PD.base.a, df.PD.a, nb_popPD))
+PD.a
+
+```
+
+```{r}
+PD.a <- PD.a |>
+  dplyr::select(-Species)
+
+HRPD.a <- merge(HR.a, PD.a, by = wclust, all = F) #equivalent to HRPD.a <- inner_join(HR.a, PD.a, by = join_by("clustPD")), but more convenient when using a generic variable like wclust.
+HRPD.a
+```
+
+To account for the variability in sampling effort between clusters, we weight each HRS/PD pair according to the number of PD records and the number of HRS records represented. These weights will be used in mixed linear models.
+
+```{r}
+fun_weights <- function(nbHR, nbPD){
+  #nbHR and nbPD are two vectors
+  scHR <- scale(nbHR)
+  scHR = scHR - min(scHR) + 1 #+1 to give a minimum weight of 1 to populations with only 1 observation.
+  scPD <- scale(nbPD)
+  scPD <- scPD - min(scPD) + 1
+  
+  return (scHR * scPD)
+}
+```
+
+```{r}
+HRPD.a$weightsMLM <- fun_weights(HRPD.a$nb_individualsHR, HRPD.a$nb_popPD)
+HRPD.a
+```
+
+```{r}
+write.csv(HRPD.a, here("Outputs", "HR-PD-Cluster_1-average-HR-and-PD.csv"))
+```
+
+## Spatio-temporal averaging
+
+```{r}
+#First let's consider only the clusters which are common between the 2 datasets.
+
+ClHR <- unique(HR[[wclust]])
+ClPD <- unique(PD[[wclust]])
+
+#We select those which are common
+Clusters <- ClHR[ClHR %in% ClPD]
+
+#an example
+Cluster <- Clusters[31]
+```
+
+We create a generic function to calculate weighted means based on a matrix of weights.
+
+```{r}
+calcul_weighted_mean <- function(param, tableurHR, tableurPD, weight_matrix){
+    result <- sapply(1 : nrow(tableurHR), function(i){
+    values <- tableurPD[[param]]
+    weig <- weight_matrix[,i]
+    
+    if (all(weig == 0) | sum(weig == Inf | sum(weig == -Inf) | all(is.na(weig)))){
+      weig <- rep(1, length(weig))
+      } #To avoid returning NaN in weighted.mean
+    
+    return(weighted.mean(x = values, w = weig))
+  })
+   return (result)
+}
+   
+```
+
+The function InClusterMatching associates each HRS data point with a weighted average of the PD values within the cluster. The closer a PD estimate is (temporally of spatially) from the HRS estimate, the higher its weight. So the "spatio-temporally averaged PD" computed will tend to represent the local PD.
+
+The number of PD records for each dyad will be the number of PD estimates which had a significant contribution (more than 5% of the maximum contributor) to the final PD value.
+
+```{r}
+InClusterMatching <- function(Cluster){
+  
+  tabHR <- HR[HR[[wclust]] == Cluster,]
+  tabPD <- PD[PD[[wclust]] == Cluster,]
+  
+  #Spatial distance
+  distances_spatiales <- geosphere::distm(tabPD[, c("Longitude", "Latitude")],
+                                          tabHR[, c("Longitude", "Latitude")])
+  #1 row per PD estimate, 1 column per HR estimate
+  #If there is a NA, we replace it by the maximum distance
+  distances_spatiales[which(is.na(distances_spatiales))] <- max(distances_spatiales[!is.na(distances_spatiales)])
+  #Let's normalize the distances to compare with the date.
+  moy.sp <- mean(distances_spatiales)
+  std.sp <- sd(distances_spatiales)
+  if (std.sp != 0 & !is.na(std.sp)){ # Warning: if values are constant, std = 0. If there is only 1 value, std = NA. In that case, we do not normalize
+    distances_spatiales <- (distances_spatiales-moy.sp)/std.sp
+  }
+  
+
+  #Temporal distance
+  distances_temporelles <- sapply(1:nrow(tabHR), function(i){
+    yearStartHR <- tabHR$yearStart[i]
+    yearEndHR <- tabHR$yearEnd[i]
+    #Let's compute the distance with all the localities where we have PD
+    distances_temporelles.i <- sapply(1:nrow(tabPD), function(j){
+      yearStartPD <- tabPD$yearStart[j]
+      yearEndPD <- tabPD$yearEnd[j]
+      distance.i_j <- sqrt( (yearStartHR - yearStartPD)**2 + (yearEndHR - yearEndPD)**2 )
+      return(distance.i_j)
+    })
+    return(distances_temporelles.i)
+  })
+  #If there is a NA, we replace it by a large distance
+  distances_temporelles[which(is.na(distances_temporelles))] <- max(distances_temporelles[!is.na(distances_temporelles)])
+  #Let's normalize the distances to compare with the date
+  moy.te <- mean(distances_temporelles)
+  std.te <- sd(distances_temporelles)
+  if (std.te !=0 & !is.na(std.te)){ #Idem
+    distances_temporelles <- (distances_temporelles-moy.te)/std.te
+  }
+  
+  #Temporal overlap
+  dist_overlap <- sapply(1:nrow(tabHR), function(i){
+    yearStartHR <- tabHR$yearStart[i]
+    yearEndHR <- tabHR$yearEnd[i]
+    
+    #What is the overlap?
+    dist_overlap.i <- sapply(1:nrow(tabPD), function(j){
+      yearStartPD <- tabPD$yearStart[j]
+      yearEndPD <- tabPD$yearEnd[j]
+      
+      #If there is any missing value, we bypass this stage
+      if (any(is.na(c(yearStartHR, yearEndHR, yearStartPD, yearEndPD)))){
+        prop_overlap <- 0
+      }
+      #There are 4 situations in which the 2 periods overlap
+      # HR ------------
+      # PD        -----------
+      else if (yearEndHR >= yearStartPD & yearEndHR <= yearEndPD & yearStartHR <= yearStartPD){
+        duration_ov <- yearEndHR - yearStartPD
+        prop_overlap <- 2 * duration_ov / (yearEndPD - yearStartPD + yearEndHR - yearStartHR)
+      }
+      # HR         -----------
+      # PD       -------------------
+      else if (yearEndHR <= yearEndPD & yearStartHR >= yearStartPD){
+        duration_ov <- yearEndHR - yearStartHR
+        prop_overlap <- 2 * duration_ov / (yearEndPD - yearStartPD + yearEndHR - yearStartHR)
+      }
+      # HR ------------------------------
+      # PD            ------------
+      else if (yearEndHR >= yearEndPD & yearStartHR <= yearStartPD){
+        duration_ov <- yearEndPD - yearStartPD
+        prop_overlap <- 2 * duration_ov / (yearEndPD - yearStartPD + yearEndHR - yearStartHR)
+      }
+      # HR              ---------
+      # PD     ------------
+      else if (yearStartHR <= yearEndPD & yearStartHR >= yearStartPD & yearEndHR >= yearEndPD){
+        duration_ov <- yearEndPD - yearStartHR
+        prop_overlap <- 2 * duration_ov / (yearEndPD - yearStartPD + yearEndHR - yearStartHR)
+      } else { prop_overlap <- 0}
+      
+      return(1 - prop_overlap)
+    })
+    return(dist_overlap.i)
+  })
+  #If there is a NA, we replace it by the minimum overlap (= 1)
+  dist_overlap[which(is.na(dist_overlap))] <- 1
+  
+  #Sum of distances. Each column corresponds to 1 locality for HR estimates. Each row corresponds to 1 locality for PD estimates. We suggest to give 4 times more weight to spatial distance than temporal and overlap distances (so 4/2 ratio).
+  
+  distances <- 4 * distances_spatiales + distances_temporelles + dist_overlap
+  
+  #Warning: if there is only 1 value for PD estimate, then it returns a single list, which we have to be converted into a matrix
+  
+  if (!is.matrix(distances)){ distances <- as.matrix(t(distances)) }
+  
+  # We want to create a weight matrix. To have only positive values and emphasis the importance of close localities, we can have the following formula:
+  
+  mat_weights <- 2^(-(distances))
+  
+  #Warning, there can be non-desired values, like Inf, NA, or 0 when distance is too large
+  if(all(mat_weights == 0) | all(mat_weights == Inf) | all(mat_weights == -Inf) | all(is.na(mat_weights))){
+    mat_weights <- matrix(1, nrow = nrow(mat_weights), ncol = ncol(mat_weights)) 
+  }
+  
+  PD_average <- calcul_weighted_mean("Density", tabHR, tabPD, mat_weights)
+  yearStartPD <- calcul_weighted_mean("yearStartPD", tabHR, tabPD, mat_weights)
+  yearEndPD <- calcul_weighted_mean("yearEndPD", tabHR, tabPD, mat_weights)
+  sigma_average <- calcul_weighted_mean("sigma", tabHR, tabPD, mat_weights)
+  
+  
+  #To calculate the number of PD estimates that are represented in a given HRS/PD pair, we only keep the PD records that contribute significantly to the final pair (that is, their weight is at least 5% of the maximum weight).
+  
+  nb_popPD_5percent <- sapply(1 : nrow(tabHR), function(i){
+    weig <- mat_weights[,i]
+    significant_contributions <- weig > max(weig) * 0.05
+    return (sum(significant_contributions))
+  })
+  #Which are the populations which contributes significantly?
+  id_popPD_5percent <- sapply(1 : nrow(tabHR), function(i){
+    weig <- mat_weights[,i]
+    significant_contributors <- tabPD$pop_id[which(weig > max(weig) * 0.05)]
+    return (paste(significant_contributors, collapse = " "))
+  })
+  
+  tabTOT <- data.frame(tabHR, Density = PD_average, sigma = sigma_average, yearStartPD = yearStartPD, yearEndPD = yearEndPD, nb_popPD_5percent = nb_popPD_5percent, id_popPD_5percent = id_popPD_5percent)
+  
+  return(tabTOT)
+}
+```
+
+```{r}
+for (x in 1:length(Clusters)){
+  print(x)
+  print(InClusterMatching(Clusters[x]))
+}
+```
+
+```{r}
+list.e <- lapply(Clusters, InClusterMatching)
+HRPD.e <- bind_rows(list.e)
+```
+
+Assign weights.
+
+```{r}
+HRPD.e$weightsMLM <- fun_weights(HRPD.e$nb_individuals, HRPD.e$nb_popPD_5percent)
+HRPD.e
+```
+
+```{r}
+write.csv(HRPD.e, here("Outputs", "HR-PD-Cluster_closest_averaged.csv"), row.names = F)
+```
+
+# Temporal distance
+
+```{r}
+Time_gap <- function(df){
+  a <- mean(abs(df$yearStartHR - df$yearStartPD), na.rm = TRUE)
+  b <- mean(abs(df$yearEndHR - df$yearEndPD), na.rm = TRUE)
+  c <- median(abs(df$yearStartHR - df$yearStartPD), na.rm = TRUE)
+  d <- median(abs(df$yearEndHR - df$yearEndPD), na.rm = TRUE)
+  retour <- data.frame(Mean_absolute_distance = c(a,b,(a+b)/2), Median_absolute_distance = c(c,d, (c+d)/2))
+  rownames(retour) <- c("Study start", "Study end", "Total")
+  return(retour)
+}
+```
+
+```{r}
+Time_gap(HRPD.a)
+```
+
+```{r}
+Time_gap(HRPD.e)
+```
+
+# Map of the clusters
+
+```{r}
+library(ggmap)
+#register_stadiamaps("I cannot share it to you", write = FALSE)
+world <- map_data("world", wrap = c(-180,180))
+world <- world[-which(world$region == "Antarctica"),]
+```
+
+```{r}
+basemap <- ggplot(world) +
+  geom_polygon(aes(x = long, y = lat, group = group),
+               fill = "white", colour = "lightgrey", linewidth = 0.3) + #To draw the countries
+  theme(panel.background = element_rect(fill = "lightblue1"),
+        panel.grid = element_blank(),
+        legend.background = element_blank(),
+        legend.text = element_text(size = 15),
+        legend.title = element_blank()) #For the ocean
+basemap
+#panel.background=element_rect(fill="lightskyblue1")
+```
+
+Where are the clusters remaining after dispersal filter?
+
+```{r}
+unique_clusters_HR <- unique(HR[[wclust]]) #All the clusters kept
+unique_clusters <- unique_clusters_HR[unique_clusters_HR %in% PD[[wclust]]]
+
+lat <- sapply(unique_clusters, function(i){
+  centroid <- unique(HR[HR[[wclust]] == i, wc.centroid]) #we take the centroid of this cluster
+  return(strsplit(centroid, split = "_")[[1]][1]) #the strings before "_" are the latitude
+})
+
+long <- sapply(unique_clusters, function(i){
+  centroid <- unique(HR[HR[[wclust]] == i, wc.centroid])
+  return(strsplit(centroid, split = "_")[[1]][2]) #the strings after "_" are the longitude
+}) #explain what this function does
+
+latlongclust <- data.frame(id_clust = unique_clusters, Longitude = as.numeric(long), Latitude = as.numeric(lat))
+latlongclust <- separate(latlongclust,col = id_clust, into = c("Species", "numero_cluster"), sep = "_")
+latlongclust$Species <- factor(latlongclust$Species, levels = sp_ordered)
+latlongclust
+```
+
+```{r}
+colors2 <- colors[unique(HRclust$Species) %in% unique(latlongclust$Species)]
+
+basemap + geom_point(data = latlongclust, mapping = aes(x = Longitude, y = Latitude, col = Species)) +
+  scale_color_manual(values = colors2) +
+  labs(title = paste("nclusters =", nrow(latlongclust))) +
+  ggsave(here("Outputs", "Clusters_records.png"), height = 7, width = 16)
+```
